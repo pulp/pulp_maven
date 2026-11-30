@@ -9,7 +9,8 @@ S3_BACKENDS = {"storages.backends.s3.S3Storage", "storages.backends.s3boto3.S3Bo
 
 
 def enabled(repository):
-    return repository.pulp_labels.get("path_index") == "true"
+    # The path index is keyed on repository versions
+    return repository.versioned and repository.pulp_labels.get("path_index") == "true"
 
 
 def profile(domain):

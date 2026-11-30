@@ -32,6 +32,12 @@ def present_in(new_version, exclude_added=False):
         new_version: the version being finalized.
         exclude_added: only match content that was already in the version this one is based on.
     """
+    if not new_version.repository.versioned:
+        relations = new_version._content_relationships().filter(content_id=OuterRef("pk"))
+        if exclude_added:
+            relations = relations.exclude(content_id__in=new_version.added().values("pk"))
+        return Exists(relations)
+
     relations = RepositoryContent.objects.filter(
         repository_id=new_version.repository_id,
         content_id=OuterRef("pk"),
@@ -44,6 +50,14 @@ def present_in(new_version, exclude_added=False):
 
 def changed_in(new_version, model, added=True, removed=True):
     """Return the ``model`` units that ``new_version`` added and/or removed (in one subquery)."""
+    if not new_version.repository.versioned:
+        pks = Content.objects.none()
+        if added:
+            pks |= new_version.added()
+        if removed:
+            pks |= new_version.removed()
+        return model.objects.filter(pk__in=pks.values("pk"))
+
     condition = Q()
     if added:
         condition |= Q(version_added=new_version)
@@ -66,7 +80,8 @@ def remove_duplicates(new_version):
     from the added units, and types whose unique constraint already rules out duplicates within a
     domain are skipped.
     """
-    if new_version.base_version_id:
+    # Repository memberships have no base_version_id
+    if getattr(new_version, "base_version_id", None):
         # Rare: the "existing" content is the base version rather than the previous one.
         core_remove_duplicates(new_version)
         return

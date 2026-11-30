@@ -18,8 +18,28 @@ class MavenRepositorySerializer(platform.RepositorySerializer):
     Serializer for Maven Repositories.
     """
 
+    versioned = serializers.BooleanField(
+        help_text=_(
+            "Whether the repository keeps repository versions. Unversioned repositories store "
+            "their content directly and do not support checkpoints, retention or the path index. "
+            "Can only be set on creation."
+        ),
+        default=True,
+        required=False,
+    )
+
+    def validate(self, data):
+        """Validate the MavenRepository data."""
+        data = super().validate(data)
+
+        if self.instance and "versioned" in data and data["versioned"] != self.instance.versioned:
+            raise serializers.ValidationError(
+                {"versioned": _("Can only be set on repository creation.")}
+            )
+        return data
+
     class Meta:
-        fields = platform.RepositorySerializer.Meta.fields
+        fields = platform.RepositorySerializer.Meta.fields + ("versioned",)
         model = models.MavenRepository
 
 
