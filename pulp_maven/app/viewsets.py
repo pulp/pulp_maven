@@ -113,7 +113,7 @@ class MavenArtifactViewSet(SingleArtifactContentUploadViewSet):
                 "effect": "allow",
             },
             {
-                "action": ["create"],
+                "action": ["create", "upload_sync"],
                 "principal": "authenticated",
                 "effect": "allow",
                 "condition": [
@@ -188,7 +188,7 @@ class MavenMetadataViewSet(SingleArtifactContentUploadViewSet):
                 "effect": "allow",
             },
             {
-                "action": ["create"],
+                "action": ["create", "upload_sync"],
                 "principal": "authenticated",
                 "effect": "allow",
                 "condition": [

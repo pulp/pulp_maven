@@ -13,8 +13,9 @@ from pulp_maven.app.path_index.config import S3_BACKENDS, enabled, profile, stor
 
 @pytest.mark.parametrize("labels", [{}, {"path_index": "false"}, {"path_index": True}])
 def test_only_explicit_label_enables_index(labels):
-    assert not enabled(SimpleNamespace(pulp_labels=labels))
-    assert enabled(SimpleNamespace(pulp_labels={"path_index": "true"}))
+    assert not enabled(SimpleNamespace(versioned=True, pulp_labels=labels))
+    assert enabled(SimpleNamespace(versioned=True, pulp_labels={"path_index": "true"}))
+    assert not enabled(SimpleNamespace(versioned=False, pulp_labels={"path_index": "true"}))
 
 
 def repository(backend="storages.backends.s3.S3Storage"):

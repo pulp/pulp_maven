@@ -11,7 +11,7 @@ from rest_framework.exceptions import Throttled
 from rest_framework.response import Response
 from rest_framework.viewsets import ViewSet
 
-from pulpcore.plugin.models import Artifact, ContentArtifact
+from pulpcore.plugin.models import Artifact, Content, ContentArtifact
 from pulpcore.plugin.tasking import dispatch
 from pulpcore.plugin.util import get_domain
 
@@ -231,6 +231,12 @@ class MavenApiViewSet(ViewSet):
             if created or content.version.endswith("-SNAPSHOT"):
                 pkg.update_from_pom(artifact)
                 pkg.save()
+
+        if not repo.versioned:
+            with repo.new_version() as membership:
+                membership.remove_content(MavenMetadata.objects.filter(pk__in=remove_content_units))
+                membership.add_content(Content.objects.filter(pk__in=add_content_units))
+            return Response(status=201)
 
         dispatched_task = dispatch(
             aadd_and_remove,

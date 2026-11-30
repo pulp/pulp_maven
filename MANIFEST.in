@@ -10,3 +10,4 @@ include unittest_requirements.txt
 recursive-include pulp_maven *.java
 recursive-include pulp_maven *.xml
 exclude releasing.md
+exclude ci_requirements.txt

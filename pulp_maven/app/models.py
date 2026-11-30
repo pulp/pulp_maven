@@ -661,8 +661,19 @@ class MavenRepository(Repository, AutoAddObjPermsMixin):
     REMOTE_TYPES = [MavenRemote]  # noqa: RUF012
     PULL_THROUGH_SUPPORTED = True
 
+    def _pull_through_add_unversioned(self, cpk):
+        """Skip metadata generation, like versioned pull-through."""
+        _pull_through_ctx.active = True
+        try:
+            super()._pull_through_add_unversioned(cpk)
+        finally:
+            _pull_through_ctx.active = False
+
     def pull_through_add_content(self, content_artifact):
-        """Use a task that skips metadata generation for pull-through content."""
+        """Skip metadata generation for pull-through content; versioned repositories use a task."""
+        if not self.versioned:
+            return super().pull_through_add_content(content_artifact)
+
         from pulpcore.plugin.models import RepositoryContent
 
         cpk = content_artifact.content_id
@@ -689,7 +700,10 @@ class MavenRepository(Repository, AutoAddObjPermsMixin):
         )
 
     async def async_pull_through_add_content(self, content_artifact):
-        """Use a task that skips metadata generation for pull-through content."""
+        """Skip metadata generation for pull-through content; versioned repositories use a task."""
+        if not self.versioned:
+            return await super().async_pull_through_add_content(content_artifact)
+
         from pulpcore.plugin.models import RepositoryContent
 
         cpk = content_artifact.content_id
@@ -1109,7 +1123,6 @@ class MavenRepository(Repository, AutoAddObjPermsMixin):
             Artifact,
             ContentArtifact,
             RemoteArtifact,
-            RepositoryContent,
         )
 
         from pulp_maven.app.tasks import _parse_index_pages, _save_artifacts_batch
@@ -1135,17 +1148,13 @@ class MavenRepository(Repository, AutoAddObjPermsMixin):
 
         if affected_paths is None:
             # Compute all ancestor directory paths for added/removed non-index content.
-            pulp_type_q = Q(content__pulp_type__in=[MARTIFACT_TYPE, METADATA_TYPE])
-            added_pks = RepositoryContent.objects.filter(
-                pulp_type_q,
-                repository=self,
-                version_added=new_version,
-            ).values_list("content_id", flat=True)
-            removed_pks = RepositoryContent.objects.filter(
-                pulp_type_q,
-                repository=self,
-                version_removed=new_version,
-            ).values_list("content_id", flat=True)
+            pulp_types = [MARTIFACT_TYPE, METADATA_TYPE]
+            added_pks = (
+                new_version.added().filter(pulp_type__in=pulp_types).values_list("pk", flat=True)
+            )
+            removed_pks = (
+                new_version.removed().filter(pulp_type__in=pulp_types).values_list("pk", flat=True)
+            )
 
             all_content_pks = added_pks | removed_pks
             if not all_content_pks.exists():
