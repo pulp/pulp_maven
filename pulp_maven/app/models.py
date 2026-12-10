@@ -39,6 +39,13 @@ logger = getLogger(__name__)
 # finalize_new_version delays version creation and races with subsequent reads.
 _pull_through_ctx = threading.local()
 
+# Thread-local used to skip packages/metadata regeneration while converting an unversioned
+# repository back to versioned. The live content (including its maven-metadata.xml and packages) is
+# carried over verbatim from the membership, so regenerating them is redundant and would mint
+# duplicate units; only index pages still need regenerating, for the directories changed while
+# unversioned (finalize auto-scopes those).
+_conversion_ctx = threading.local()
+
 
 class MavenContentMixin:
     @staticmethod
@@ -353,6 +360,75 @@ def _same_coordinates(fields, artifacts):
     return Exists(artifacts.filter(**{field: OuterRef(field) for field in fields}))
 
 
+def _live_coordinate_rows(
+    model,
+    match_fields,
+    coord_tuples,
+    domain_pk,
+    select_columns,
+    *,
+    repo_pk=None,
+    distinct=False,
+    extra_where="",
+    extra_params=(),
+):
+    """Rows of ``select_columns`` from ``model`` whose ``match_fields`` match one of ``coord_tuples``.
+
+    One statement returning the columns each caller consumes rather than primary keys: drive from an
+    explicit ``unnest`` of the coordinate arrays (one ``text[]`` per match field) JOINed to the
+    model's coordinate columns, so PostgreSQL uses the ``(group_id, artifact_id[, version])`` index.
+    The unversioned alternative — ``_same_coordinates`` over ``pk_queryset`` — hands the planner an
+    ``unnest`` of a pk array it estimates at 200 rows and then seq-scans the whole table. Returning
+    the columns directly also avoids the round trip of fetching primary keys into Python and sending
+    them back as a ``pk__in`` array; when ``repo_pk`` is given the live ``EXISTS``
+    (``version_added IS NULL``) already covers what a ``present`` re-check would, so callers drop it.
+    When ``repo_pk`` is ``None`` every domain row at the coordinates matches.
+
+    ``select_columns`` are ``model`` field names, with ``"pk"`` for the primary key. ``extra_where``
+    is extra SQL referencing the joined table alias ``m`` (e.g. ``"m.version IS NULL"``); its ``%s``
+    placeholders bind ``extra_params``. ``model`` must be a Maven detail model with
+    ``group_id``/``artifact_id``[/``version``] columns and a ``_pulp_domain`` field; ``match_fields``
+    is :data:`GA_FIELDS` or :data:`GAV_FIELDS`.
+    """
+    coord_tuples = list(coord_tuples)
+    if not coord_tuples:
+        return []
+    columns = list(zip(*coord_tuples))  # one list of values per match field
+    quote = connection.ops.quote_name
+    pk_col = model._meta.pk.column
+
+    def column_of(name):
+        return pk_col if name == "pk" else model._meta.get_field(name).column
+
+    domain_col = model._meta.get_field("_pulp_domain").column
+    unnest_args = ", ".join(["%s::text[]"] * len(match_fields))
+    coord_cols = ", ".join(f"c{i}" for i in range(len(match_fields)))
+    join_on = " AND ".join(
+        f"m.{quote(column_of(field))} = p.c{i}" for i, field in enumerate(match_fields)
+    )
+    select_sql = ", ".join(f"m.{quote(column_of(name))}" for name in select_columns)
+    sql = (
+        f"SELECT {'DISTINCT ' if distinct else ''}{select_sql} "
+        f"FROM unnest({unnest_args}) AS p({coord_cols}) "
+        f"JOIN {quote(model._meta.db_table)} m ON {join_on} "
+        f"WHERE m.{quote(domain_col)} = %s"
+    )
+    params = [list(column) for column in columns] + [domain_pk]
+    if repo_pk is not None:
+        sql += (
+            " AND EXISTS (SELECT 1 FROM core_repositorycontent rc "
+            f"WHERE rc.content_id = m.{quote(pk_col)} "
+            "AND rc.repository_id = %s AND rc.version_added_id IS NULL)"
+        )
+        params.append(repo_pk)
+    if extra_where:
+        sql += f" AND ({extra_where})"
+        params.extend(extra_params)
+    with connection.cursor() as cursor:
+        cursor.execute(sql, params)
+        return cursor.fetchall()
+
+
 def _parse_poms(content_artifacts):
     """Parse POM files concurrently; map each key of ``content_artifacts`` to metadata or None."""
     from concurrent.futures import ThreadPoolExecutor
@@ -401,19 +477,20 @@ def _read_prefixes_txt(pks):
 
 def _prefix_in_version(prefix, present):
     """Whether any artifact matching ``present`` has a group_id with the given prefix."""
-    from pulp_maven.app.tasks import _compute_prefix
-
     head = prefix.lstrip("/")
     if "/" not in head:  # A one-segment prefix only comes from that exact group_id.
         return MavenArtifact.objects.filter(present, group_id=head).exists()
-    # Superset of the matches ("a.b" also matches "a.bc"), checked exactly while streaming.
-    candidates = MavenArtifact.objects.filter(present).filter(
-        Q(group_id__startswith=head.replace("/", ".")) | Q(group_id__startswith=head)
-    )
-    return any(
-        _compute_prefix(group_id) == prefix
-        for group_id in candidates.values_list("group_id", flat=True).iterator(chunk_size=1000)
-    )
+    # A two-segment prefix "/a/b" matches exactly the group "a.b" and its dotted descendants
+    # ("a.b.c"), but not a lexical neighbour like "a.bc". The equality is sargable on the group_id
+    # index; the startswith compiles to LIKE 'a.b.%', which is not sargable on a btree under a
+    # non-C collation (e.g. en_US.UTF-8), so OR-ed with the equality the whole condition plans as a
+    # sequential scan. .exists() keeps that cheap anyway -- the scan stops at the first match
+    # (~2ms when the prefix is still present) and is bounded (~80ms over ~1.5M rows when it is gone)
+    # -- and still replaces streaming and re-checking a LIKE superset in Python.
+    group = head.replace("/", ".")
+    return MavenArtifact.objects.filter(
+        present, Q(group_id=group) | Q(group_id__startswith=f"{group}.")
+    ).exists()
 
 
 def _bulk_get_or_create_index_pages(dir_to_artifact, pulp_domain):
@@ -438,13 +515,13 @@ def _bulk_get_or_create_index_pages(dir_to_artifact, pulp_domain):
         # fields in true multi-row statements under the same transaction.
         parent_rows = []
         child_rows = []
-        for path, sha256 in missing_pages:
+        for page_path, sha256 in missing_pages:
             parent = Content(
                 pulp_type=MavenIndexPage.get_pulp_type(),
                 pulp_domain=pulp_domain,
             )
             parent_rows.append(parent)
-            child_rows.append((parent.pk, path, sha256, pulp_domain.pk))
+            child_rows.append((parent.pk, page_path, sha256, pulp_domain.pk))
 
         table = connection.ops.quote_name(MavenIndexPage._meta.db_table)
         columns = (
@@ -470,9 +547,9 @@ def _bulk_get_or_create_index_pages(dir_to_artifact, pulp_domain):
             # Another task can create a matching page after the initial lookup. The
             # batch transaction has rolled back, so resolve only this rare race with
             # the regular collision-safe save path.
-            for path, sha256 in missing_pages:
+            for page_path, sha256 in missing_pages:
                 page = MavenIndexPage(
-                    path=path,
+                    path=page_path,
                     sha256=sha256,
                     _pulp_domain=pulp_domain,
                 )
@@ -481,11 +558,11 @@ def _bulk_get_or_create_index_pages(dir_to_artifact, pulp_domain):
                         page.save()
                 except IntegrityError:
                     page = MavenIndexPage.objects.get(
-                        path=path,
+                        path=page_path,
                         sha256=sha256,
                         _pulp_domain=pulp_domain,
                     )
-                page_pks[(path, sha256)] = page.pk
+                page_pks[(page_path, sha256)] = page.pk
         else:
             page_pks.update(
                 {
@@ -661,13 +738,51 @@ class MavenRepository(Repository, AutoAddObjPermsMixin):
     REMOTE_TYPES = [MavenRemote]  # noqa: RUF012
     PULL_THROUGH_SUPPORTED = True
 
+    def new_version(self, base_version=None):
+        """Allow seeding an unversioned repository from a ``base_version``.
+
+        pulpcore forbids ``base_version`` for unversioned repositories (there are no versions
+        to base on). Maven permits it as a one-way migration aid: modifying an unversioned
+        repository and supplying the version of some (typically versioned) repository copies
+        that version's content into the unversioned repository's current state, so a user can
+        switch an existing repository's content over to an unversioned repository.
+
+        Only the real maven content is carried over -- the pre-generated ``MavenIndexPage``
+        HTML listings are deliberately excluded, because an unversioned repository renders its
+        directory listings dynamically from pulpcore's ``RepositoryContentArtifact`` path index
+        rather than from stored index pages. ``finalize_new_version`` then regenerates
+        maven-metadata.xml for the seeded artifacts.
+        """
+        if not self.versioned and base_version is not None:
+            # base_version=None here returns an empty membership without pulpcore raising;
+            # we seed it ourselves, excluding the pre-generated HTML index pages.
+            membership = super().new_version(base_version=None)
+            membership.set_content(
+                base_version.content.exclude(pulp_type=MavenIndexPage.get_pulp_type())
+            )
+            return membership
+        return super().new_version(base_version=base_version)
+
+    def _live_membership_filter(self):
+        """Filter kwarg selecting the rows that make up this repository's current content.
+
+        For a versioned repository the live rows are those not yet removed
+        (``version_removed__isnull=True``). An unversioned repository tracks membership on
+        ``version_added`` (NULL means present), and converting from versioned leaves the old
+        ``version_added``-set/``version_removed``-NULL rows behind as inert history — so the
+        versioned filter would match content that is no longer live.
+        """
+        if self.versioned:
+            return {"version_removed__isnull": True}
+        return {"version_added__isnull": True}
+
     def pull_through_add_content(self, content_artifact):
         """Use a task that skips metadata generation for pull-through content."""
         from pulpcore.plugin.models import RepositoryContent
 
         cpk = content_artifact.content_id
         already_present = RepositoryContent.objects.filter(
-            content__pk=cpk, repository=self, version_removed__isnull=True
+            content__pk=cpk, repository=self, **self._live_membership_filter()
         )
         if not cpk or already_present.exists():
             return None
@@ -694,7 +809,7 @@ class MavenRepository(Repository, AutoAddObjPermsMixin):
 
         cpk = content_artifact.content_id
         already_present = RepositoryContent.objects.filter(
-            content__pk=cpk, repository=self, version_removed__isnull=True
+            content__pk=cpk, repository=self, **self._live_membership_filter()
         )
         if not cpk or await already_present.aexists():
             return None
@@ -717,10 +832,35 @@ class MavenRepository(Repository, AutoAddObjPermsMixin):
 
     def finalize_new_version(self, new_version):
         """Remove duplicates, ensure packages, and generate metadata and index pages."""
+        if not self.versioned:
+            # Unversioned repositories serve their current state dynamically from pulpcore's
+            # RepositoryContentArtifact path index (pulp/pulpcore PULP-2550): directory listings
+            # and files are rendered on demand, and one-live-unit-per-path is enforced by the slot
+            # index -- so the content-based remove_duplicates (racy without a lock, and redundant
+            # with the slot index), the pre-generated HTML index pages, the bloom filter and the
+            # version-keyed immutable path index are all skipped. Maven metadata still has to be
+            # refreshed whenever an artifact version is added or removed, so packages and
+            # maven-metadata.xml are regenerated below as they are for versioned repositories --
+            # except during conversion (_conversion_ctx), where the content (including the
+            # maven-metadata.xml and package units) is carried over from the versioned latest version
+            # verbatim, so regenerating it is redundant and, at millions of artifacts, would dominate
+            # the conversion.
+            if not getattr(_pull_through_ctx, "active", False) and not getattr(
+                _conversion_ctx, "active", False
+            ):
+                self._ensure_packages(new_version)
+                self._generate_metadata(new_version)
+            return
         remove_duplicates(new_version)
         if not getattr(_pull_through_ctx, "active", False):
-            self._ensure_packages(new_version)
-            self._generate_metadata(new_version)
+            # Converting back to versioned carries the live content over verbatim: its packages and
+            # maven-metadata.xml are already present, so skip regenerating them (which would be
+            # redundant and mint duplicate units). Index pages still need regenerating for the
+            # directories whose listings changed while unversioned -- _generate_index_pages
+            # auto-scopes to the added/removed content, and rebuilds from the carried-forward pages.
+            if not getattr(_conversion_ctx, "active", False):
+                self._ensure_packages(new_version)
+                self._generate_metadata(new_version)
             self._generate_index_pages(new_version)
             self._generate_bloom_filter(new_version)
 
@@ -744,6 +884,52 @@ class MavenRepository(Repository, AutoAddObjPermsMixin):
         """Remove the repository's Bloom filter from Redis."""
         delete_bloom_filter(self)
 
+    def _changed_rows(
+        self,
+        model,
+        match_fields,
+        coords,
+        versioned_qs,
+        select_columns,
+        *,
+        present=None,
+        live=True,
+        distinct=False,
+        extra_q=None,
+        extra_where="",
+        extra_params=(),
+    ):
+        """Rows of ``select_columns`` for ``model`` at the changed ``coords`` (``match_fields`` tuples).
+
+        Versioned repositories filter the model with the correlated-coordinate ``EXISTS``
+        (:func:`_same_coordinates` over ``versioned_qs``), plus ``present`` and ``extra_q`` when
+        given. Unversioned repositories join the explicit coordinate arrays on the indexed
+        coordinate columns and return the columns directly (:func:`_live_coordinate_rows`), with
+        ``extra_where``/``extra_params`` as the SQL equivalent of ``extra_q`` and ``live`` scoping to
+        the repository's live rows (``live=False`` matches every row at the coordinates in the
+        domain). The live ``EXISTS`` already covers ``present``, so the unversioned path omits it.
+        Both return an iterable of ``select_columns`` value tuples.
+        """
+        if self.versioned:
+            qs = model.objects.filter(_same_coordinates(match_fields, versioned_qs))
+            if present is not None:
+                qs = qs.filter(present)
+            if extra_q is not None:
+                qs = qs.filter(extra_q)
+            rows = qs.values_list(*select_columns)
+            return rows.distinct() if distinct else rows
+        return _live_coordinate_rows(
+            model,
+            match_fields,
+            coords,
+            self.pulp_domain_id,
+            select_columns,
+            repo_pk=self.pk if live else None,
+            distinct=distinct,
+            extra_where=extra_where,
+            extra_params=extra_params,
+        )
+
     def _ensure_packages(self, new_version):
         """Manage MavenPackage version membership. Creates missing packages when a POM is available."""
         from django.db.models import F, Value
@@ -762,24 +948,35 @@ class MavenRepository(Repository, AutoAddObjPermsMixin):
             return
 
         present = present_in(new_version)
-        changed_gav = _same_coordinates(GAV_FIELDS, changed_in(new_version, MavenArtifact))
+        changed_gavs = added_gavs | removed_gavs
+        changed_artifacts = changed_in(new_version, MavenArtifact)
         # Added files are in the version, so their GAVs are live. A GAV whose files were removed
         # stays live while any of its files remain.
         live_gavs = set(added_gavs)
         if removed_gavs:
             live_gavs.update(
-                MavenArtifact.objects.filter(
-                    present, _same_coordinates(GAV_FIELDS, removed_artifacts)
+                self._changed_rows(
+                    MavenArtifact,
+                    GAV_FIELDS,
+                    removed_gavs,
+                    removed_artifacts,
+                    GAV_FIELDS,
+                    present=present,
+                    distinct=True,
                 )
-                .values_list(*GAV_FIELDS)
-                .distinct()
             )
 
         existing_pkgs = {
             (group_id, artifact_id, version): pk
-            for group_id, artifact_id, version, pk in MavenPackage.objects.filter(
-                changed_gav, _pulp_domain=self.pulp_domain
-            ).values_list(*GAV_FIELDS, "pk")
+            for group_id, artifact_id, version, pk in self._changed_rows(
+                MavenPackage,
+                GAV_FIELDS,
+                changed_gavs,
+                changed_artifacts,
+                (*GAV_FIELDS, "pk"),
+                live=False,
+                extra_q=Q(_pulp_domain=self.pulp_domain),
+            )
         }
         gavs_needing_pom = {
             gav for gav in live_gavs if gav not in existing_pkgs or gav[2].endswith("-SNAPSHOT")
@@ -788,11 +985,18 @@ class MavenRepository(Repository, AutoAddObjPermsMixin):
         pom_cas = {}
         if gavs_needing_pom:
             pom_pk_to_gav = {}
-            for pk, *gav in MavenArtifact.objects.filter(
-                present,
-                changed_gav,
-                filename=Concat(F("artifact_id"), Value("-"), F("version"), Value(".pom")),
-            ).values_list("pk", *GAV_FIELDS):
+            for pk, *gav in self._changed_rows(
+                MavenArtifact,
+                GAV_FIELDS,
+                changed_gavs,
+                changed_artifacts,
+                ("pk", *GAV_FIELDS),
+                present=present,
+                extra_q=Q(
+                    filename=Concat(F("artifact_id"), Value("-"), F("version"), Value(".pom"))
+                ),
+                extra_where="m.filename = m.artifact_id || '-' || m.version || '.pom'",
+            ):
                 if tuple(gav) in gavs_needing_pom:
                     pom_pk_to_gav[pk] = tuple(gav)
             for ca in ContentArtifact.objects.filter(
@@ -841,9 +1045,14 @@ class MavenRepository(Repository, AutoAddObjPermsMixin):
         if dead_gavs:
             dead_pks = [
                 pk
-                for pk, *gav in MavenPackage.objects.filter(
-                    present, _same_coordinates(GAV_FIELDS, removed_artifacts)
-                ).values_list("pk", *GAV_FIELDS)
+                for pk, *gav in self._changed_rows(
+                    MavenPackage,
+                    GAV_FIELDS,
+                    removed_gavs,
+                    removed_artifacts,
+                    ("pk", *GAV_FIELDS),
+                    present=present,
+                )
                 if tuple(gav) in dead_gavs
             ]
             if dead_pks:
@@ -977,15 +1186,39 @@ class MavenRepository(Repository, AutoAddObjPermsMixin):
             skipped_unreadable,
         )
 
-    def _generate_metadata(self, new_version):
-        """Generate maven-metadata.xml and checksums for affected (group_id, artifact_id) pairs."""
-        from pulp_maven.app.tasks import (
-            METADATA_FILENAMES,
-            _metadata_entry,
-            _save_metadata_batch,
-            _version_level_metadata_entry,
-        )
+    def _metadata_lock_key(self):
+        """Advisory-lock key serializing metadata/prefixes.txt writes for this repository.
 
+        A single per-repository key, not one per (group_id, artifact_id): every unversioned
+        finalize must also update the repository's one prefixes.txt, so all metadata generation in
+        a repository already serialized on that single resource -- per-GA locks bought no real
+        parallelism. They were also unbounded (one advisory lock per changed GA): a large add, or a
+        conversion that counts every GA as added, could take tens of thousands of advisory locks in
+        one transaction and exhaust PostgreSQL's shared lock table (``out of shared memory``),
+        failing the operation and affecting unrelated sessions. One lock per transaction removes
+        that failure mode.
+        """
+        return f"pulp_maven:meta:{self.pk}"
+
+    @staticmethod
+    def _advisory_xact_lock(key_text):
+        """Take a transaction-scoped PostgreSQL advisory lock keyed on an arbitrary string."""
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", [key_text])
+
+    def _acquire_metadata_lock(self):
+        """Take the single per-repository metadata lock (see _metadata_lock_key)."""
+        self._advisory_xact_lock(self._metadata_lock_key())
+
+    def _generate_metadata(self, new_version):
+        """Generate maven-metadata.xml and checksums for affected (group_id, artifact_id) pairs.
+
+        Unversioned repositories deploy in-request without a repository lock, so the read of a
+        GA's current versions and the write of its maven-metadata.xml (and the repository's shared
+        prefixes.txt) must not interleave with a concurrent deploy to the same repository. A single
+        transaction-scoped per-repository advisory lock serializes concurrent unversioned deploys to
+        the same repository. Versioned repositories already hold the repository lock.
+        """
         changed_artifacts = changed_in(new_version, MavenArtifact)
         added_gavs = set(
             changed_in(new_version, MavenArtifact, removed=False)
@@ -997,20 +1230,55 @@ class MavenRepository(Repository, AutoAddObjPermsMixin):
         )
         if not added_gavs and not removed_gavs:
             return
+        if not self.versioned:
+            # When finalize runs inside an outer transaction this atomic() is a savepoint, so the
+            # transaction-scoped advisory lock binds to the outer transaction and is held until it
+            # commits -- past this block. That is strictly more conservative (correct, slightly less
+            # parallel), never a missed lock.
+            with transaction.atomic():
+                self._acquire_metadata_lock()
+                self._generate_metadata_body(
+                    new_version, changed_artifacts, added_gavs, removed_gavs
+                )
+        else:
+            self._generate_metadata_body(new_version, changed_artifacts, added_gavs, removed_gavs)
+
+    def _generate_metadata_body(self, new_version, changed_artifacts, added_gavs, removed_gavs):
+        """Compute and persist maven-metadata.xml, checksums and prefixes.txt for the changed GAs."""
+        from pulp_maven.app.tasks import (
+            METADATA_FILENAMES,
+            _metadata_entry,
+            _save_metadata_batch,
+            _version_level_metadata_entry,
+        )
 
         present = present_in(new_version)
-        changed_pair = _same_coordinates(GA_FIELDS, changed_artifacts)
-        stale_pks = set(
-            MavenMetadata.objects.filter(
-                present, changed_pair, version=None, filename__in=METADATA_FILENAMES
-            ).values_list("pk", flat=True)
-        )
+        changed_ga_coords = {
+            (group_id, artifact_id) for group_id, artifact_id, _ in added_gavs | removed_gavs
+        }
+        stale_pks = {
+            pk
+            for (pk,) in self._changed_rows(
+                MavenMetadata,
+                GA_FIELDS,
+                changed_ga_coords,
+                changed_artifacts,
+                ("pk",),
+                present=present,
+                extra_q=Q(version=None, filename__in=METADATA_FILENAMES),
+                extra_where="m.version IS NULL AND m.filename = ANY(%s)",
+                extra_params=(list(METADATA_FILENAMES),),
+            )
+        }
         versions_by_pair = defaultdict(set)
-        for group_id, artifact_id, version in (
-            MavenArtifact.objects.filter(present, changed_pair)
-            .values_list(*GAV_FIELDS)
-            .distinct()
-            .iterator()
+        for group_id, artifact_id, version in self._changed_rows(
+            MavenArtifact,
+            GA_FIELDS,
+            changed_ga_coords,
+            changed_artifacts,
+            GAV_FIELDS,
+            present=present,
+            distinct=True,
         ):
             versions_by_pair[(group_id, artifact_id)].add(version)
         entries = [
@@ -1018,20 +1286,34 @@ class MavenRepository(Repository, AutoAddObjPermsMixin):
             for (group_id, artifact_id), versions in versions_by_pair.items()
         ]
 
-        if any(version.endswith("-SNAPSHOT") for _, _, version in added_gavs | removed_gavs):
-            changed_gav = _same_coordinates(GAV_FIELDS, changed_artifacts)
+        changed_gav_coords = added_gavs | removed_gavs
+        if any(version.endswith("-SNAPSHOT") for _, _, version in changed_gav_coords):
             stale_pks.update(
-                MavenMetadata.objects.filter(
-                    present,
-                    changed_gav,
-                    version__endswith="-SNAPSHOT",
-                    filename__in=METADATA_FILENAMES,
-                ).values_list("pk", flat=True)
+                pk
+                for (pk,) in self._changed_rows(
+                    MavenMetadata,
+                    GAV_FIELDS,
+                    changed_gav_coords,
+                    changed_artifacts,
+                    ("pk",),
+                    present=present,
+                    extra_q=Q(version__endswith="-SNAPSHOT", filename__in=METADATA_FILENAMES),
+                    extra_where="m.version LIKE %s AND m.filename = ANY(%s)",
+                    extra_params=("%-SNAPSHOT", list(METADATA_FILENAMES)),
+                )
             )
             snapshot_filenames = defaultdict(list)
-            for group_id, artifact_id, version, filename in MavenArtifact.objects.filter(
-                present, changed_gav, version__endswith="-SNAPSHOT"
-            ).values_list(*GAV_FIELDS, "filename"):
+            for group_id, artifact_id, version, filename in self._changed_rows(
+                MavenArtifact,
+                GAV_FIELDS,
+                changed_gav_coords,
+                changed_artifacts,
+                (*GAV_FIELDS, "filename"),
+                present=present,
+                extra_q=Q(version__endswith="-SNAPSHOT"),
+                extra_where="m.version LIKE %s",
+                extra_params=("%-SNAPSHOT",),
+            ):
                 snapshot_filenames[(group_id, artifact_id, version)].append(filename)
             entries.extend(
                 _version_level_metadata_entry(*gav, filenames)
@@ -1317,9 +1599,9 @@ class MavenRepository(Repository, AutoAddObjPermsMixin):
 
             # Fetch all backing artifacts directly through their domain-scoped digests.
             digest_to_paths = defaultdict(list)
-            for path in modified_index_paths:
-                page = existing_indexes[path]
-                digest_to_paths[page.sha256].append(path)
+            for index_path in modified_index_paths:
+                page = existing_indexes[index_path]
+                digest_to_paths[page.sha256].append(index_path)
 
             artifacts_by_digest = {}
             digests = list(digest_to_paths)

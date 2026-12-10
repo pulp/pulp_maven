@@ -58,12 +58,25 @@ def collapse_maven_builds(queryset):
     )
 
 
+def _version_repository_id(repository_version):
+    """Repository pk for either a ``RepositoryVersion`` or an unversioned ``RepositoryMembership``.
+
+    A ``RepositoryMembership`` exposes the repository object but no ``repository_id`` FK column.
+    """
+    return getattr(repository_version, "repository_id", None) or repository_version.repository.pk
+
+
 def _in_version_bounds_q(repository_version, prefix=""):
     """Version-added/removed bounds for rows present in ``repository_version``.
 
     ``prefix`` is empty for ``RepositoryContent`` and ``in_repo__`` for the
     filtered membership join. Both catalog paths use this helper.
+
+    An unversioned ``RepositoryMembership`` has no version number; its current content is the live
+    rows (``version_added IS NULL``), so match those instead of a version-number range.
     """
+    if getattr(repository_version, "number", None) is None:
+        return Q(**{f"{prefix}version_added__isnull": True})
     return Q(**{f"{prefix}version_added__number__lte": repository_version.number}) & (
         Q(**{f"{prefix}version_removed__isnull": True})
         | Q(**{f"{prefix}version_removed__number__gt": repository_version.number})
@@ -78,7 +91,7 @@ def memberships_in_version(repository_version):
     content unit whenever that array is shorter than 65535.
     """
     return RepositoryContent.objects.filter(
-        repository_id=repository_version.repository_id,
+        repository_id=_version_repository_id(repository_version),
     ).filter(_in_version_bounds_q(repository_version))
 
 
@@ -167,7 +180,9 @@ def annotate_grouped_last_updated(queryset, repository_version):
         queryset.annotate(
             in_repo=FilteredRelation(
                 "version_memberships",
-                condition=Q(version_memberships__repository_id=repository_version.repository_id),
+                condition=Q(
+                    version_memberships__repository_id=_version_repository_id(repository_version)
+                ),
             )
         )
         .values("group_id", "artifact_id")
