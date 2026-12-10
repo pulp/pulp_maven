@@ -42,7 +42,7 @@ jobs:
 
       - name: "Install python dependencies"
         run: |
-          uv pip install gitpython packaging -r plugin_template/requirements.txt
+          uv pip install -r plugin_template/requirements.txt
 
       - name: "Configure Git with pulpbot name and email"
         run: |
@@ -83,30 +83,30 @@ jobs:
         with:
           fetch-depth: 0
           path: "pulp_maven"
-          ref: "0.38"
+          ref: "0.39"
 
       - name: "Run update"
         working-directory: "pulp_maven"
         run: |
-          ../plugin_template/scripts/update_ci.sh --release
+          ../plugin_template/scripts/update_ci.sh
 
       - name: "Create Pull Request for CI files"
         uses: "peter-evans/create-pull-request@v8"
-        id: "create_pr_0_38"
+        id: "create_pr_0_39"
         with:
           token: "${{ secrets.RELEASE_TOKEN }}"
           path: "pulp_maven"
           committer: "pulpbot <pulp-infra@redhat.com>"
           author: "pulpbot <pulp-infra@redhat.com>"
-          title: "Update CI files for branch 0.38"
-          branch: "update-ci/0.38"
-          base: "0.38"
+          title: "Update CI files for branch 0.39"
+          branch: "update-ci/0.39"
+          base: "0.39"
           delete-branch: true
       - name: "Mark PR automerge"
         working-directory: "pulp_maven"
         run: |
-          gh pr merge --rebase --auto "${{ steps.create_pr_0_38.outputs.pull-request-number }}"
-        if: "steps.create_pr_0_38.outputs.pull-request-number"
+          gh pr merge --rebase --auto "${{ steps.create_pr_0_39.outputs.pull-request-number }}"
+        if: "steps.create_pr_0_39.outputs.pull-request-number"
         env:
           GH_TOKEN: "${{ secrets.RELEASE_TOKEN }}"
         continue-on-error: true
