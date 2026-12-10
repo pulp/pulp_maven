@@ -50,6 +50,164 @@ METADATA_FILENAMES = [
 PREFIXES_TXT_FILENAME = ".meta/prefixes.txt"
 
 
+def convert_to_unversioned(repository_pk):
+    """Convert a versioned MavenRepository into an unversioned one in place.
+
+    Runs under an exclusive repository lock. The repository's current served content (its latest
+    complete version) is captured, the repository is flipped to unversioned, and that content is
+    seeded as the unversioned current state -- maven artifacts, packages and metadata, but not the
+    pre-generated HTML index pages, which an unversioned repository renders dynamically from the
+    path index. Existing repository versions are left in place as inert history; unversioned reads
+    ignore them (their RepositoryContent rows have version_added set, unlike unversioned rows).
+
+    The repository must not be served or deployed to while this runs. The exclusive task lock does
+    not block Maven deploys, which take no repository lock, so a deploy overlapping the conversion
+    can succeed and still lose its content. Remove the repository from its distributions before
+    converting and add it back once the task finishes.
+    """
+    from pulp_maven.app.models import _conversion_ctx
+
+    repository = MavenRepository.objects.get(pk=repository_pk)
+    if not repository.versioned:
+        raise ValueError("Repository is already unversioned.")
+    # Capture the served content before flipping: latest_version() returns a RepositoryMembership
+    # once the repository is unversioned, so the RepositoryVersion must be read while still versioned.
+    base_version = repository.latest_version()
+    # Drop the experimental `path_index` label: it selects the version-keyed path index subsystem,
+    # which only resolves complete RepositoryVersions. The converted repository keeps its old
+    # versions as inert history, so leaving the label set would make the content app keep serving
+    # index pages from the frozen path index of the latest old version instead of rendering them
+    # dynamically from the (now authoritative) unversioned current state.
+    pulp_labels = dict(repository.pulp_labels or {})
+    pulp_labels.pop("path_index", None)
+    # Flip and seed atomically so a seed failure rolls the flip back: otherwise the repository is
+    # left unversioned but empty, and a retry hits the "already unversioned" guard and can never
+    # recover. The guard above and base_version are read before the block, while still versioned.
+    with transaction.atomic():
+        # Repository.save() has a BEFORE_UPDATE lifecycle hook that forbids changing `versioned`
+        # after creation. This conversion deliberately flips it, so bypass the hook with a direct
+        # UPDATE and mirror the changes on the in-memory instance for new_version() below.
+        MavenRepository.objects.filter(pk=repository.pk).update(
+            versioned=False, pulp_labels=pulp_labels
+        )
+        repository.versioned = False
+        repository.pulp_labels = pulp_labels
+        # The maven new_version(base_version=...) override seeds the unversioned current state from
+        # the version's content (excluding MavenIndexPage). _conversion_ctx tells
+        # finalize_new_version to skip packages/metadata regeneration: the maven-metadata.xml and
+        # package units are carried over from the versioned version verbatim (they were produced by
+        # the same generator at the last deploy), so regenerating them is redundant and, at millions
+        # of artifacts, would dominate the conversion.
+        _conversion_ctx.active = True
+        try:
+            with repository.new_version(base_version=base_version):
+                pass
+        finally:
+            _conversion_ctx.active = False
+
+
+def convert_to_versioned(repository_pk):
+    """Convert an unversioned MavenRepository back into a versioned one in place.
+
+    The inverse of ``convert_to_unversioned``. A new ``RepositoryVersion`` is built from the
+    repository's current live membership by applying only the post-conversion *delta* on top of the
+    pre-conversion latest version, so the work scales with the number of changes rather than the
+    repository size:
+
+    - The pre-conversion latest version is the base; its content -- including its ``MavenIndexPage``
+      directory listings -- carries forward into the new version.
+    - Content added while unversioned (``added``) is added; content removed while unversioned
+      (``removed``, excluding index pages so they carry forward) is tombstoned. This correctly
+      handles the subtle case where a package removed after the forward conversion must not reappear:
+      ``remove_content`` tombstones the base's carry-forward row rather than leaving it live.
+    - maven-metadata.xml and packages are already present in the carried content, so their
+      regeneration is skipped (``_conversion_ctx``); index pages are regenerated only for the
+      directories touched by the delta (``finalize_new_version`` auto-scopes them and rebuilds from
+      the carried-forward pages).
+
+    The delta is computed with ``Exists``/``~Exists`` subqueries, never a ``pk__in`` over the full
+    live set, so it does not hit PostgreSQL's bind-parameter cap on large repositories. Requires the
+    repository to have at least one version (a born-unversioned repository has none to build on).
+
+    The repository must not be served or deployed to while this runs. The exclusive task lock does
+    not block Maven deploys, which take no repository lock, so a deploy overlapping the conversion
+    can succeed and still lose its content. Remove the repository from its distributions before
+    converting and add it back once the task finishes.
+    """
+    from pulpcore.plugin.models import (
+        Content,
+        RepositoryContent,
+        RepositoryContentArtifact,
+    )
+
+    from pulp_maven.app.models import MavenIndexPage, _conversion_ctx
+
+    repository = MavenRepository.objects.get(pk=repository_pk)
+    if repository.versioned:
+        raise ValueError("Repository is already versioned.")
+    base = repository.versions.complete().order_by("number").last()
+    if base is None:
+        raise ValueError("Repository has no version to build on; cannot convert to versioned.")
+
+    # Post-conversion delta, expressed as subqueries so neither the live set nor the base set is
+    # ever materialized into a pk__in (which would exceed PostgreSQL's 65535-parameter cap at scale).
+    live_rel = RepositoryContent.objects.filter(
+        repository_id=repository.pk, version_added__isnull=True, content_id=OuterRef("pk")
+    )
+    base_rel = base._content_relationships().filter(content_id=OuterRef("pk"))
+    added = Content.objects.filter(Exists(live_rel)).filter(~Exists(base_rel))
+    removed = (
+        Content.objects.filter(Exists(base_rel))
+        .filter(~Exists(live_rel))
+        .exclude(pulp_type=MavenIndexPage.get_pulp_type())
+    )
+
+    # Flip and rebuild atomically so a failure rolls the flip back: otherwise the repository is left
+    # versioned without a version reflecting its content, and a retry hits the "already versioned"
+    # guard and can never recover. The guards and base are read before the block.
+    with transaction.atomic():
+        # Repository.save() has a BEFORE_UPDATE lifecycle hook that forbids changing `versioned`
+        # after creation. This conversion deliberately flips it, so bypass the hook with a direct
+        # UPDATE, then refresh_from_db() to load versioned=True AND reset the lifecycle change
+        # snapshot -- otherwise the repository.save() that new_version() performs would see
+        # `versioned` as changed and trip the hook.
+        MavenRepository.objects.filter(pk=repository.pk).update(versioned=True)
+        repository.refresh_from_db()
+        # new_version() seeds content_ids from the base version (so its content, including index
+        # pages, carries forward); add/remove apply only the delta. _conversion_ctx tells
+        # finalize_new_version to skip packages/metadata regeneration (carried over verbatim).
+        _conversion_ctx.active = True
+        try:
+            with repository.new_version() as new_version:
+                new_version.add_content(added)
+                new_version.remove_content(removed)
+                # Drop the live membership rows (version_added IS NULL) here, inside the version
+                # block and before finalize. add_content/remove_content evaluate their querysets
+                # immediately, so the delta is already applied. If these rows survived into finalize,
+                # the repository is already versioned, so remove_duplicates' present_in() matches
+                # them (version_removed IS NULL, and not excluded by version_added=new_version) and
+                # removes every newly carried MavenMetadata unit as a duplicate of its own live row,
+                # leaving each changed GA with no maven-metadata.xml.
+                RepositoryContent.objects.filter(
+                    repository_id=repository.pk, version_added__isnull=True
+                ).delete()
+        finally:
+            _conversion_ctx.active = False
+        # Drop the now-superseded unversioned-only path index. It is ignored by versioned serving
+        # but stale.
+        # Delete the path index directory (is_dir=True) rows before the file (is_dir=False) rows.
+        # The refcount-maintenance trigger (rca_maintain_dirs_delete_trigger) fires FOR EACH ROW only
+        # on file-row deletes; for each one it walks the ancestor directories decrementing child_count
+        # and deleting any that reach zero. Deleting the whole index in one statement therefore does,
+        # per file row, an ancestor walk plus cascade deletes, with every file under a common ancestor
+        # contending on the same near-root directory rows -- O(rows x depth) at millions of artifacts.
+        # With the directory rows already gone, each file-row delete finds no parent to update and the
+        # trigger EXITs after a single no-op probe: no walk, no cascade, no hot-row contention.
+        rca = RepositoryContentArtifact.objects.filter(repository_id=repository.pk)
+        rca.filter(is_dir=True).delete()
+        rca.filter(is_dir=False).delete()
+
+
 def _compute_prefix(group_id):
     """Return the repository prefix for a Maven group ID.
 
@@ -437,6 +595,14 @@ def repair_index_pages(repository_pk):
     from pulp_maven.app.models import MavenIndexPage, _pull_through_ctx
 
     repository = MavenRepository.objects.get(pk=repository_pk)
+    if not repository.versioned:
+        # Unversioned repositories render directory pages dynamically from the path index and hold
+        # no stored MavenIndexPage units; adding them is meaningless. The viewset rejects this
+        # action, but guard here too so any other caller is protected.
+        raise ValueError(
+            "Index pages are rendered dynamically for unversioned repositories; "
+            "there is nothing to repair."
+        )
     latest_version = repository.latest_version()
 
     if not latest_version:
@@ -741,7 +907,8 @@ def repair_packages(repository_pk):
 
     from pulp_maven.app.models import _pull_through_ctx
 
-    version_before = latest_version.number
+    # An unversioned repository's latest_version() is a RepositoryMembership with no number.
+    version_before = getattr(latest_version, "number", None)
     pkgs_before = MavenPackage.objects.filter(pk__in=latest_version.content).count()
 
     # Skip finalize_new_version's auto steps so this version only touches package membership.
@@ -758,7 +925,7 @@ def repair_packages(repository_pk):
         "repair_packages: repository=%r version %s -> %s | MavenPackages %d -> %d (%.1fs)",
         repository.name,
         version_before,
-        new_latest.number,
+        getattr(new_latest, "number", None),
         pkgs_before,
         pkgs_after,
         time.monotonic() - started,

@@ -11,7 +11,7 @@ from rest_framework.exceptions import Throttled
 from rest_framework.response import Response
 from rest_framework.viewsets import ViewSet
 
-from pulpcore.plugin.models import Artifact, ContentArtifact
+from pulpcore.plugin.models import Artifact, Content, ContentArtifact
 from pulpcore.plugin.tasking import dispatch
 from pulpcore.plugin.util import get_domain
 
@@ -232,19 +232,33 @@ class MavenApiViewSet(ViewSet):
                 pkg.update_from_pom(artifact)
                 pkg.save()
 
-        dispatched_task = dispatch(
-            aadd_and_remove,
-            exclusive_resources=[repo],
-            immediate=True,
-            deferred=False,
-            kwargs={
-                "repository_pk": str(repo.pk),
-                "add_content_units": add_content_units,
-                "remove_content_units": remove_content_units,
-            },
-        )
+        if repo.versioned:
+            dispatched_task = dispatch(
+                aadd_and_remove,
+                exclusive_resources=[repo],
+                immediate=True,
+                deferred=False,
+                kwargs={
+                    "repository_pk": str(repo.pk),
+                    "add_content_units": add_content_units,
+                    "remove_content_units": remove_content_units,
+                },
+            )
 
-        if has_task_completed(dispatched_task):
+            if has_task_completed(dispatched_task):
+                return Response(status=201)
+        else:
+            # Unversioned repositories take no repository lock: add the content within the
+            # request so concurrent Maven deploys to the same repository do not serialize behind
+            # an exclusive lock (requirement C of the bucket-repository design). The
+            # RepositoryContentArtifact path index serializes writes per relative path (last
+            # writer wins via ON CONFLICT), which is all the coordination a deploy needs.
+            # new_version() takes no lock for unversioned repositories, and its finalize step
+            # still refreshes maven-metadata.xml for the added content.
+            with repo.new_version() as new_version:
+                new_version.add_content(Content.objects.filter(pk__in=add_content_units))
+                if remove_content_units:
+                    new_version.remove_content(Content.objects.filter(pk__in=remove_content_units))
             return Response(status=201)
 
     @staticmethod

@@ -32,6 +32,20 @@ def present_in(new_version, exclude_added=False):
         new_version: the version being finalized.
         exclude_added: only match content that was already in the version this one is based on.
     """
+    if not new_version.repository.versioned:
+        # Unversioned content lives in RepositoryContent rows with no version; removal deletes the
+        # row, so "present" is simply the repository's live (version_added IS NULL) rows.
+        relations = RepositoryContent.objects.filter(
+            repository_id=new_version.repository.pk,
+            content_id=OuterRef("pk"),
+            version_added__isnull=True,
+        )
+        if exclude_added:
+            # Single uuid[] array parameter rather than one bind parameter per added pk.
+            relations = relations.exclude(
+                content_id__in=pk_queryset(Content, new_version._added).values("pk")
+            )
+        return Exists(relations)
     relations = RepositoryContent.objects.filter(
         repository_id=new_version.repository_id,
         content_id=OuterRef("pk"),
@@ -44,6 +58,18 @@ def present_in(new_version, exclude_added=False):
 
 def changed_in(new_version, model, added=True, removed=True):
     """Return the ``model`` units that ``new_version`` added and/or removed (in one subquery)."""
+    if not new_version.repository.versioned:
+        # The unversioned membership tracks the content it added and removed in this operation
+        # as pk sets rather than through version_added/version_removed relations.
+        pks = set()
+        if added:
+            pks |= new_version._added
+        if removed:
+            pks |= new_version._removed
+        # Pass the pks as a single uuid[] array parameter (pk_queryset) rather than one bind
+        # parameter each: for a conversion from a large base version this set holds millions of
+        # pks, which would exceed PostgreSQL's 65535-parameter-per-statement limit as pk__in.
+        return pk_queryset(model, pks)
     condition = Q()
     if added:
         condition |= Q(version_added=new_version)

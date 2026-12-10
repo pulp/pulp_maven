@@ -509,7 +509,7 @@ class MavenRepositoryViewSet(RepositoryViewSet, ModifyRepositoryActionMixin, Rol
                 ],
             },
             {
-                "action": ["modify"],
+                "action": ["modify", "convert_to_unversioned", "convert_to_versioned"],
                 "principal": "authenticated",
                 "effect": "allow",
                 "condition": [
@@ -615,6 +615,11 @@ class MavenRepositoryViewSet(RepositoryViewSet, ModifyRepositoryActionMixin, Rol
         """Resolve optional `repository_version` href/PRN, else latest complete version."""
         href = self.request.query_params.get("repository_version")
         if not href:
+            if not repository.versioned:
+                # An unversioned repository's current content is its live membership, not any
+                # RepositoryVersion. A converted repository keeps its old versions as inert history,
+                # so resolving to the latest of those would freeze the catalog at conversion time.
+                return repository.latest_version()
             try:
                 # content_ids is a UUID per content unit. The catalog never reads it.
                 return repository.versions.complete().defer("content_ids").latest()
@@ -936,6 +941,11 @@ class MavenRepositoryViewSet(RepositoryViewSet, ModifyRepositoryActionMixin, Rol
         Generate HTML directory index pages for all directories in the repository.
         """
         repository = self.get_object()
+        if not repository.versioned:
+            raise ValidationError(
+                "Index pages are rendered dynamically for unversioned repositories; "
+                "there is nothing to repair."
+            )
         result = dispatch(
             repair_index_pages,
             exclusive_resources=[repository],
@@ -986,6 +996,18 @@ class MavenRepositoryViewSet(RepositoryViewSet, ModifyRepositoryActionMixin, Rol
         from pulp_maven.app.path_index.state import descriptor
 
         repository = self.get_object()
+        if not repository.versioned:
+            # Unversioned repositories serve directory listings dynamically and keep no path index;
+            # any pre-conversion version left as history is not the current state.
+            return Response(
+                {
+                    "enabled": False,
+                    "ready": False,
+                    "latest_version": None,
+                    "manifest_digest": None,
+                    "error": "",
+                }
+            )
         latest = (
             RepositoryVersion.objects.filter(repository=repository, complete=True)
             .only("pk", "info")
@@ -1026,6 +1048,11 @@ class MavenRepositoryViewSet(RepositoryViewSet, ModifyRepositoryActionMixin, Rol
         from pulp_maven.app.tasks.path_index import build_path_index
 
         repository = self.get_object()
+        if not repository.versioned:
+            raise ValidationError(
+                "Unversioned repositories serve directory listings dynamically and have no path "
+                "index to build."
+            )
         version = (
             self._requested_repository_version(repository)
             if request.query_params.get("repository_version")
@@ -1048,8 +1075,73 @@ class MavenRepositoryViewSet(RepositoryViewSet, ModifyRepositoryActionMixin, Rol
         from pulp_maven.app.tasks.path_index import compact_path_index
 
         repository = self.get_object()
+        if not repository.versioned:
+            raise ValidationError(
+                "Unversioned repositories serve directory listings dynamically and have no path "
+                "index to compact."
+            )
         result = dispatch(
             compact_path_index,
+            exclusive_resources=[repository],
+            kwargs={"repository_pk": str(repository.pk)},
+        )
+        return OperationPostponedResponse(result, request)
+
+    @extend_schema(
+        summary="Convert to unversioned",
+        description=(
+            "Convert this versioned repository into an unversioned repository. Dispatches a task "
+            "that takes an exclusive lock on the repository, flips it to unversioned, and seeds "
+            "its current state (maven artifacts, packages and metadata, but not HTML index pages) "
+            "from the latest version. Existing repository versions are left in place as history. "
+            "The repository must not be served or deployed to while the conversion runs: the "
+            "exclusive task lock does not block Maven deploys, which take no repository lock, so a "
+            "deploy overlapping the conversion can succeed and still lose its content. Remove the "
+            "repository from its distributions first and add it back once the task finishes."
+        ),
+        request=None,
+        responses={202: AsyncOperationResponseSerializer},
+    )
+    @action(detail=True, methods=["post"])
+    def convert_to_unversioned(self, request, pk, **kwargs):
+        """Convert a versioned repository into an unversioned one via a repository-locked task."""
+        from pulp_maven.app.tasks import convert_to_unversioned
+
+        repository = self.get_object()
+        if not repository.versioned:
+            raise ValidationError("Repository is already unversioned.")
+        result = dispatch(
+            convert_to_unversioned,
+            exclusive_resources=[repository],
+            kwargs={"repository_pk": str(repository.pk)},
+        )
+        return OperationPostponedResponse(result, request)
+
+    @extend_schema(
+        summary="Convert to versioned",
+        description=(
+            "Convert this unversioned repository back into a versioned repository. Dispatches a "
+            "task that takes an exclusive lock on the repository, flips it to versioned, and "
+            "reconstitutes its current live content as a new repository version. Existing (pre-"
+            "conversion) versions remain as history. The repository must not be served or deployed "
+            "to while the conversion runs: the exclusive task lock does not block Maven deploys, "
+            "which take no repository lock, so a deploy overlapping the conversion can succeed and "
+            "still lose its content. Remove the repository from its distributions first and add it "
+            "back once the task finishes."
+        ),
+        request=None,
+        responses={202: AsyncOperationResponseSerializer},
+    )
+    @action(detail=True, methods=["post"])
+    def convert_to_versioned(self, request, pk, **kwargs):
+        """Convert an unversioned repository back into a versioned one via a repository-locked task."""
+        from pulp_maven.app.tasks import convert_to_versioned
+
+        repository = self.get_object()
+        if repository.versioned:
+            raise ValidationError("Repository is already versioned.")
+        result = dispatch(
+            convert_to_versioned,
             exclusive_resources=[repository],
             kwargs={"repository_pk": str(repository.pk)},
         )
