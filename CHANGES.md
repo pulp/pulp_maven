@@ -8,6 +8,15 @@
 
 [//]: # (towncrier release notes start)
 
+## 0.39.0 (2026-12-10) {: #0.39.0 }
+
+#### Features {: #0.39.0-feature }
+
+- Added a convert_to_unversioned action on Maven repositories that dispatches a repository-locked task to convert a versioned repository into an unversioned one in place, seeding its current state (maven artifacts, packages, and metadata, but not HTML index pages) from the latest version. The experimental ``path_index`` label is removed during conversion so directory listings are served dynamically from the unversioned current state rather than from the frozen version-keyed path index.
+- Added support for serving unversioned Maven repositories dynamically from the pulpcore path index, refreshing maven-metadata.xml as artifact versions are added or removed.
+
+---
+
 ## 0.38.0 (2026-11-26) {: #0.38.0 }
 
 #### Features {: #0.38.0-feature }
