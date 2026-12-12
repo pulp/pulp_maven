@@ -5,6 +5,14 @@ Users can use the Maven Deploy Plugin to deploy a project to Pulp.
 At this time this feature does not use authentication.
 There is also no distinction between SNAPSHOT and release repositories.
 
+!!! note "Concurrent deploys"
+
+    Deploying to a **versioned** repository takes an exclusive lock on it, so a
+    second deploy to the same repository while one is in flight is throttled with
+    `HTTP 429` and the client must retry. [Unversioned
+    repositories](unversioned-repositories.md) take no lock and accept concurrent
+    deploys without throttling.
+
 ## 1. Create a new Maven repository
 
 === "run"
