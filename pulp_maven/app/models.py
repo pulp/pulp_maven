@@ -7,7 +7,7 @@ from os import path
 
 from django.contrib.postgres.indexes import GinIndex
 from django.db import IntegrityError, connection, models, transaction
-from django.db.models import Exists, OuterRef, Q
+from django.db.models import Exists, Max, OuterRef, Q
 from django_lifecycle import AFTER_CREATE, AFTER_DELETE, AFTER_UPDATE, hook
 
 from pulpcore.plugin.models import (
@@ -620,6 +620,91 @@ class MavenRemote(Remote, AutoAddObjPermsMixin):
         ]
 
 
+# Checksum sidecars served alongside a dynamically generated maven-metadata.xml.
+_METADATA_CHECKSUM_EXTS = {".md5": "md5", ".sha1": "sha1", ".sha256": "sha256"}
+
+
+def _is_artifact_metadata_request(path):
+    """True when ``path`` targets a maven-metadata.xml or one of its checksum sidecars."""
+    last_segment = path.rsplit("/", 1)[-1]
+    if last_segment == "maven-metadata.xml":
+        return True
+    return any(last_segment == "maven-metadata.xml" + ext for ext in _METADATA_CHECKSUM_EXTS)
+
+
+def _unversioned_metadata_response(repository, path):
+    """Build the artifact-level maven-metadata.xml (or a checksum sidecar) from live content.
+
+    Returns an aiohttp ``Response``, or ``None`` when this is not an artifact-level request
+    (version-level SNAPSHOT metadata is still materialized and served by the default handler)
+    or the coordinates have no live versions (let the default handler answer, e.g. with a 404).
+    """
+    import email.utils
+    import hashlib
+
+    from aiohttp.web import Response
+
+    from pulpcore.plugin.models import RepositoryContent
+
+    from pulp_maven.app.tasks import _build_maven_metadata_xml
+    from pulp_maven.app.versions import maven_version_key
+
+    last_segment = path.rsplit("/", 1)[-1]
+    checksum_algorithm = next(
+        (alg for ext, alg in _METADATA_CHECKSUM_EXTS.items() if last_segment.endswith(ext)),
+        None,
+    )
+
+    group_id, artifact_id, version = MavenMetadata.metadata_coordinates_from_path(path)
+    if version is not None:
+        return None
+
+    live = RepositoryContent.objects.filter(
+        repository_id=repository.pk,
+        content_id=OuterRef("pk"),
+        **repository._live_membership_filter(),
+    )
+    live_artifacts = MavenArtifact.objects.filter(
+        Exists(live),
+        group_id=group_id,
+        artifact_id=artifact_id,
+    )
+    versions = list(live_artifacts.values_list("version", flat=True).distinct())
+    if not versions:
+        return None
+
+    # Derive <lastUpdated> from the live content (the newest artifact's immutable creation time)
+    # rather than the wall clock, so repeated generations of unchanged content -- in particular a
+    # client's separately fetched document and checksum sidecar -- are byte-identical.
+    last_updated = live_artifacts.aggregate(latest=Max("pulp_created"))["latest"]
+    metadata_xml = _build_maven_metadata_xml(
+        group_id,
+        artifact_id,
+        sorted(versions, key=maven_version_key),
+        last_updated=last_updated,
+    )
+    if checksum_algorithm is not None:
+        body = hashlib.new(checksum_algorithm, metadata_xml).hexdigest().encode("utf-8")
+        content_type = "text/plain"
+    else:
+        body = metadata_xml
+        content_type = "application/xml"
+    # Serve caching validators so the CDN and pulp's content cache can revalidate unchanged
+    # metadata rather than regenerate and re-send it on every request. This document is built per
+    # request, so it carries the validators a stored file response would: an ETag over the exact
+    # bytes served and a Last-Modified from the newest live artifact's (immutable) creation time --
+    # both deterministic for unchanged content, so repeated generations revalidate cleanly. The
+    # ``must-revalidate`` directive keeps live content fresh: a new upload is never masked by a
+    # cached copy. This mirrors the index-page response above.
+    headers = {
+        "ETag": f'"{hashlib.sha256(body).hexdigest()}"',
+        "Cache-Control": "public, max-age=0, must-revalidate",
+    }
+    if last_updated is not None:
+        headers["Last-Modified"] = email.utils.formatdate(last_updated.timestamp(), usegmt=True)
+    return Response(body=body, content_type=content_type, charset="utf-8", headers=headers)
+
+
 class MavenDistribution(Distribution, AutoAddObjPermsMixin):
     """
     Distribution for 'maven' content.
@@ -649,6 +734,25 @@ class MavenDistribution(Distribution, AutoAddObjPermsMixin):
         response = indexed_response(self, path)
         if response is not None:
             return response
+
+        # Unversioned repositories serve the artifact-level maven-metadata.xml (and its checksum
+        # sidecars) dynamically from their live content rather than materializing it as a stored
+        # MavenMetadata unit (pulp/pulp_maven#601). The cheap filename check gates the repository
+        # lookup so only maven-metadata.xml requests pay for it.
+        if (
+            self.repository_id
+            and self.remote_id is None
+            and path
+            and _is_artifact_metadata_request(path)
+        ):
+            # self.repository is the master Repository; cast to MavenRepository for
+            # _live_membership_filter(). `versioned` is a base field, so gate on it first to
+            # skip the cast for versioned repositories.
+            if not self.repository.versioned:
+                repository = self.repository.cast()
+                metadata_response = _unversioned_metadata_response(repository, path)
+                if metadata_response is not None:
+                    return metadata_response
 
         # Resolve the live repository version for this distribution.
         if self.repository_version_id:
@@ -853,13 +957,19 @@ class MavenRepository(Repository, AutoAddObjPermsMixin):
             return
         remove_duplicates(new_version)
         if not getattr(_pull_through_ctx, "active", False):
-            # Converting back to versioned carries the live content over verbatim: its packages and
-            # maven-metadata.xml are already present, so skip regenerating them (which would be
-            # redundant and mint duplicate units). Index pages still need regenerating for the
+            # Converting back to versioned carries the live content over verbatim: packages are
+            # already present, so skip regenerating them. Index pages still need regenerating for the
             # directories whose listings changed while unversioned -- _generate_index_pages
             # auto-scopes to the added/removed content, and rebuilds from the carried-forward pages.
             if not getattr(_conversion_ctx, "active", False):
                 self._ensure_packages(new_version)
+                self._generate_metadata(new_version)
+            else:
+                # Unversioned repositories no longer materialize the artifact-level
+                # maven-metadata.xml (pulp/pulp_maven#601); a versioned repository serves it from
+                # stored content, so (re)generate it for the GAs changed while unversioned.
+                # _generate_metadata is delta-scoped (changed_in), so this scales with the
+                # conversion delta rather than the repository size.
                 self._generate_metadata(new_version)
             self._generate_index_pages(new_version)
             self._generate_bloom_filter(new_version)
@@ -1270,21 +1380,29 @@ class MavenRepository(Repository, AutoAddObjPermsMixin):
                 extra_params=(list(METADATA_FILENAMES),),
             )
         }
-        versions_by_pair = defaultdict(set)
-        for group_id, artifact_id, version in self._changed_rows(
-            MavenArtifact,
-            GA_FIELDS,
-            changed_ga_coords,
-            changed_artifacts,
-            GAV_FIELDS,
-            present=present,
-            distinct=True,
-        ):
-            versions_by_pair[(group_id, artifact_id)].add(version)
-        entries = [
-            _metadata_entry(group_id, artifact_id, sorted(versions))
-            for (group_id, artifact_id), versions in versions_by_pair.items()
-        ]
+        if self.versioned:
+            versions_by_pair = defaultdict(set)
+            for group_id, artifact_id, version in self._changed_rows(
+                MavenArtifact,
+                GA_FIELDS,
+                changed_ga_coords,
+                changed_artifacts,
+                GAV_FIELDS,
+                present=present,
+                distinct=True,
+            ):
+                versions_by_pair[(group_id, artifact_id)].add(version)
+            entries = [
+                _metadata_entry(group_id, artifact_id, sorted(versions))
+                for (group_id, artifact_id), versions in versions_by_pair.items()
+            ]
+        else:
+            # Unversioned repositories serve the artifact-level maven-metadata.xml dynamically
+            # from live content in the content handler (pulp/pulp_maven#601), so it is not
+            # materialized here. Any previously stored artifact-level metadata is still collected
+            # in ``stale_pks`` above and removed below. Version-level SNAPSHOT metadata is still
+            # generated (appended below).
+            entries = []
 
         changed_gav_coords = added_gavs | removed_gavs
         if any(version.endswith("-SNAPSHOT") for _, _, version in changed_gav_coords):

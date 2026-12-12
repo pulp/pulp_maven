@@ -730,8 +730,14 @@ def _version_level_metadata_entry(group_id, artifact_id, version, filenames):
     return group_id, artifact_id, version, base_path, metadata_xml
 
 
-def _build_maven_metadata_xml(group_id, artifact_id, versions):
-    """Build a maven-metadata.xml listing all versions for an artifact."""
+def _build_maven_metadata_xml(group_id, artifact_id, versions, last_updated=None):
+    """Build a maven-metadata.xml listing all versions for an artifact.
+
+    ``last_updated`` fixes the ``<lastUpdated>`` stamp. The dynamic (unversioned) path passes a
+    value derived from the live content so repeated generations of unchanged content are
+    byte-identical -- otherwise a client's separately fetched document and checksum sidecar can
+    disagree. The materialized path leaves it ``None`` and stamps the current time.
+    """
     root = Element("metadata")
     SubElement(root, "groupId").text = group_id
     SubElement(root, "artifactId").text = artifact_id
@@ -746,8 +752,10 @@ def _build_maven_metadata_xml(group_id, artifact_id, versions):
     for v in versions:
         SubElement(versions_elem, "version").text = v
 
-    now = datetime.datetime.now(datetime.timezone.utc)
-    SubElement(versioning, "lastUpdated").text = now.strftime("%Y%m%d%H%M%S")
+    stamp = (
+        last_updated if last_updated is not None else datetime.datetime.now(datetime.timezone.utc)
+    )
+    SubElement(versioning, "lastUpdated").text = stamp.strftime("%Y%m%d%H%M%S")
 
     return (
         b'<?xml version="1.0" encoding="UTF-8"?>\n'
