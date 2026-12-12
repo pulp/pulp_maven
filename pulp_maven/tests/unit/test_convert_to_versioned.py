@@ -179,42 +179,37 @@ def test_born_unversioned_repository_raises(domain, monkeypatch):
     assert repo.versioned is False  # guard fires before the flip
 
 
-def test_metadata_not_regenerated_on_convert(domain, monkeypatch):
-    """maven-metadata.xml is carried over from the membership, not regenerated (no new units)."""
-    repo = _unversioned_repo(monkeypatch, ("org.a", "lib", "1.0"))
-    _add(repo, ("org.c", "lib", "1.0"))  # a post-conversion change would otherwise trigger regen
+def test_convert_preserves_content_and_regenerates_artifact_metadata(domain, monkeypatch):
+    """convert_to_versioned preserves live content and regenerates artifact-level metadata.
 
-    before = set(MavenMetadata.objects.values_list("pk", flat=True))
-    convert_to_versioned(repo.pk)
-    after = set(MavenMetadata.objects.values_list("pk", flat=True))
+    Unversioned repositories no longer materialize the artifact-level ``maven-metadata.xml`` --
+    they serve it dynamically from live content (pulp/pulp_maven#601). A versioned repository
+    serves it from stored content, so converting back to versioned must regenerate it: every live
+    non-index unit carries forward (nothing dropped) and each changed GA gets a
+    ``maven-metadata.xml`` listing all its versions.
 
-    assert after == before  # no maven-metadata units minted during the conversion
-
-
-def test_new_version_content_equals_live_membership(domain, monkeypatch):
-    """The new version's content (minus index pages) equals the live membership before conversion.
-
-    Regression: ``convert_to_versioned`` deleted the ``version_added IS NULL`` membership rows only
-    *after* finalize. The repository is already flipped to versioned by then, so the versioned branch
-    of ``present_in(..., exclude_added=True)`` (``version_removed IS NULL``, not excluded by
-    ``version_added=new_version``) matched those still-live rows. ``remove_duplicates`` then saw each
-    newly carried ``MavenMetadata`` unit as a duplicate of its own live row and removed it, leaving
-    every changed GA with no ``maven-metadata.xml``. Deleting the live rows before finalize fixes it.
+    Regression guard (the original bug): ``convert_to_versioned`` deleted the
+    ``version_added IS NULL`` membership rows only *after* finalize, so ``remove_duplicates`` saw
+    each carried ``MavenMetadata`` unit as a duplicate of its own live row and removed it, leaving
+    every changed GA with no ``maven-metadata.xml``. Deleting the live rows before finalize fixes it;
+    this test still pins that every changed GA ends up with a materialized ``maven-metadata.xml``.
     """
     from pulpcore.plugin.models import Content, RepositoryContent
 
     index_type = MavenIndexPage.get_pulp_type()
 
     repo = _unversioned_repo(monkeypatch, ("org.a", "lib", "1.0"))
-    _add(repo, ("org.a", "lib", "2.0"))  # regenerates maven-metadata.xml for org.a:lib
+    _add(repo, ("org.a", "lib", "2.0"))
 
     live = set(
         RepositoryContent.objects.filter(
             repository_id=repo.pk, version_added__isnull=True
         ).values_list("content_id", flat=True)
     )
-    # Sanity: the live membership carries maven-metadata.xml units that must survive the round trip.
-    assert MavenMetadata.objects.filter(pk__in=live, filename="maven-metadata.xml").exists()
+    # The unversioned repository does not materialize the artifact-level maven-metadata.xml.
+    assert not MavenMetadata.objects.filter(
+        pk__in=live, filename="maven-metadata.xml", version=None
+    ).exists()
     live_non_index = set(
         Content.objects.filter(pk__in=live)
         .exclude(pulp_type=index_type)
@@ -224,12 +219,22 @@ def test_new_version_content_equals_live_membership(domain, monkeypatch):
     convert_to_versioned(repo.pk)
     repo.refresh_from_db()
 
+    new_content = repo.latest_version().content
     new_non_index = set(
-        Content.objects.filter(pk__in=repo.latest_version().content)
+        Content.objects.filter(pk__in=new_content)
         .exclude(pulp_type=index_type)
         .values_list("pk", flat=True)
     )
-    assert new_non_index == live_non_index
+    # Every live non-index unit carries forward -- nothing is dropped by the conversion.
+    assert live_non_index <= new_non_index
+    # The now-versioned repository materializes org.a:lib's artifact-level maven-metadata.xml.
+    assert MavenMetadata.objects.filter(
+        pk__in=new_content,
+        group_id="org.a",
+        artifact_id="lib",
+        filename="maven-metadata.xml",
+        version=None,
+    ).exists()
 
 
 def test_index_pages_carry_forward(domain, monkeypatch):

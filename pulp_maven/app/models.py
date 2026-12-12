@@ -940,13 +940,19 @@ class MavenRepository(Repository, AutoAddObjPermsMixin):
             return
         remove_duplicates(new_version)
         if not getattr(_pull_through_ctx, "active", False):
-            # Converting back to versioned carries the live content over verbatim: its packages and
-            # maven-metadata.xml are already present, so skip regenerating them (which would be
-            # redundant and mint duplicate units). Index pages still need regenerating for the
+            # Converting back to versioned carries the live content over verbatim: packages are
+            # already present, so skip regenerating them. Index pages still need regenerating for the
             # directories whose listings changed while unversioned -- _generate_index_pages
             # auto-scopes to the added/removed content, and rebuilds from the carried-forward pages.
             if not getattr(_conversion_ctx, "active", False):
                 self._ensure_packages(new_version)
+                self._generate_metadata(new_version)
+            else:
+                # Unversioned repositories no longer materialize the artifact-level
+                # maven-metadata.xml (pulp/pulp_maven#601); a versioned repository serves it from
+                # stored content, so (re)generate it for the GAs changed while unversioned.
+                # _generate_metadata is delta-scoped (changed_in), so this scales with the
+                # conversion delta rather than the repository size.
                 self._generate_metadata(new_version)
             self._generate_index_pages(new_version)
             self._generate_bloom_filter(new_version)
