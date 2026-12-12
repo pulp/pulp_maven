@@ -93,6 +93,69 @@ def test_unversioned_metadata_served_dynamically(
 
 
 @pytest.mark.parallel
+def test_unversioned_metadata_serves_cache_headers(
+    maven_artifact_api_client,
+    maven_repo_api_client,
+    random_artifact_factory,
+    maven_repo_factory,
+    maven_distribution_factory,
+    distribution_base_url,
+    monitor_task,
+):
+    """Dynamically generated metadata (and its sidecars) carry revalidation headers.
+
+    Because the document is produced per request rather than served from a stored file, the
+    content handler must attach the caching validators a normal file response would have, so the
+    CDN and pulp's content cache can revalidate unchanged metadata instead of regenerating and
+    re-sending it: an ``ETag`` over the served bytes, a ``Last-Modified`` derived from the live
+    content, and a ``Cache-Control`` that forces revalidation (live content must never be served
+    stale). Both the XML document and each checksum sidecar must carry them, and because the
+    bytes are deterministic for unchanged content the ETag must be stable across requests.
+    """
+    unique = uuid.uuid4().hex
+    artifact_id = "demo-lib"
+    ga_path = f"com/example/{unique}/{artifact_id}"
+
+    repo = maven_repo_factory(versioned=False)
+    distribution = maven_distribution_factory(repository=repo.pulp_href)
+    base_url = distribution_base_url(distribution.base_url)
+    metadata_url = urljoin(base_url, f"{ga_path}/maven-metadata.xml")
+
+    for version in ["1.0", "2.0"]:
+        artifact = random_artifact_factory(size=64)
+        content = maven_artifact_api_client.upload(
+            artifact=artifact.pulp_href,
+            relative_path=f"{ga_path}/{version}/{artifact_id}-{version}.jar",
+        )
+        monitor_task(
+            maven_repo_api_client.modify(
+                repo.pulp_href, {"add_content_units": [content.pulp_href]}
+            ).task
+        )
+
+    document = download_file(metadata_url)
+    assert document.response_obj.status == 200
+    headers = document.response_obj.headers
+
+    assert headers.get("Cache-Control") == "public, max-age=0, must-revalidate"
+    assert headers.get("Last-Modified"), "dynamic metadata must carry a Last-Modified validator"
+    # The ETag is the digest of the bytes actually served, quoted per RFC 7232.
+    assert headers.get("ETag") == f'"{hashlib.sha256(document.body).hexdigest()}"'
+
+    # Unchanged content regenerates byte-identical bytes, so the validator is stable.
+    document_again = download_file(metadata_url)
+    assert document_again.response_obj.headers.get("ETag") == headers.get("ETag")
+
+    # Each checksum sidecar carries the same caching contract, with an ETag over its own bytes.
+    for ext in [".md5", ".sha1", ".sha256"]:
+        sidecar = download_file(metadata_url + ext)
+        assert sidecar.response_obj.status == 200
+        sidecar_headers = sidecar.response_obj.headers
+        assert sidecar_headers.get("Cache-Control") == "public, max-age=0, must-revalidate"
+        assert sidecar_headers.get("ETag") == f'"{hashlib.sha256(sidecar.body).hexdigest()}"'
+
+
+@pytest.mark.parallel
 def test_unversioned_metadata_checksum_consistent_across_requests(
     maven_artifact_api_client,
     maven_repo_api_client,

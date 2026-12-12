@@ -639,6 +639,7 @@ def _unversioned_metadata_response(repository, path):
     (version-level SNAPSHOT metadata is still materialized and served by the default handler)
     or the coordinates have no live versions (let the default handler answer, e.g. with a 404).
     """
+    import email.utils
     import hashlib
 
     from aiohttp.web import Response
@@ -688,7 +689,20 @@ def _unversioned_metadata_response(repository, path):
     else:
         body = metadata_xml
         content_type = "application/xml"
-    return Response(body=body, content_type=content_type, charset="utf-8")
+    # Serve caching validators so the CDN and pulp's content cache can revalidate unchanged
+    # metadata rather than regenerate and re-send it on every request. This document is built per
+    # request, so it carries the validators a stored file response would: an ETag over the exact
+    # bytes served and a Last-Modified from the newest live artifact's (immutable) creation time --
+    # both deterministic for unchanged content, so repeated generations revalidate cleanly. The
+    # ``must-revalidate`` directive keeps live content fresh: a new upload is never masked by a
+    # cached copy. This mirrors the index-page response above.
+    headers = {
+        "ETag": f'"{hashlib.sha256(body).hexdigest()}"',
+        "Cache-Control": "public, max-age=0, must-revalidate",
+    }
+    if last_updated is not None:
+        headers["Last-Modified"] = email.utils.formatdate(last_updated.timestamp(), usegmt=True)
+    return Response(body=body, content_type=content_type, charset="utf-8", headers=headers)
 
 
 class MavenDistribution(Distribution, AutoAddObjPermsMixin):
