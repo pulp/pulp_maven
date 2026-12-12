@@ -7,7 +7,7 @@ from os import path
 
 from django.contrib.postgres.indexes import GinIndex
 from django.db import IntegrityError, connection, models, transaction
-from django.db.models import Exists, OuterRef, Q
+from django.db.models import Exists, Max, OuterRef, Q
 from django_lifecycle import AFTER_CREATE, AFTER_DELETE, AFTER_UPDATE, hook
 
 from pulpcore.plugin.models import (
@@ -663,21 +663,24 @@ def _unversioned_metadata_response(repository, path):
         content_id=OuterRef("pk"),
         **repository._live_membership_filter(),
     )
-    versions = list(
-        MavenArtifact.objects.filter(
-            Exists(live),
-            group_id=group_id,
-            artifact_id=artifact_id,
-            version__isnull=False,
-        )
-        .values_list("version", flat=True)
-        .distinct()
+    live_artifacts = MavenArtifact.objects.filter(
+        Exists(live),
+        group_id=group_id,
+        artifact_id=artifact_id,
     )
+    versions = list(live_artifacts.values_list("version", flat=True).distinct())
     if not versions:
         return None
 
+    # Derive <lastUpdated> from the live content (the newest artifact's immutable creation time)
+    # rather than the wall clock, so repeated generations of unchanged content -- in particular a
+    # client's separately fetched document and checksum sidecar -- are byte-identical.
+    last_updated = live_artifacts.aggregate(latest=Max("pulp_created"))["latest"]
     metadata_xml = _build_maven_metadata_xml(
-        group_id, artifact_id, sorted(versions, key=maven_version_key)
+        group_id,
+        artifact_id,
+        sorted(versions, key=maven_version_key),
+        last_updated=last_updated,
     )
     if checksum_algorithm is not None:
         body = hashlib.new(checksum_algorithm, metadata_xml).hexdigest().encode("utf-8")

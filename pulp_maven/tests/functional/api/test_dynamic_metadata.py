@@ -8,6 +8,7 @@ numbers whose Maven order differs from their lexicographic order.
 """
 
 import hashlib
+import time
 import uuid
 from urllib.parse import urljoin
 from xml.etree import ElementTree
@@ -89,3 +90,64 @@ def test_unversioned_metadata_served_dynamically(
     assert not any(
         m.filename == "maven-metadata.xml" and m.version is None for m in stored.results
     ), "artifact-level maven-metadata.xml must not be materialized for unversioned repositories"
+
+
+@pytest.mark.parallel
+def test_unversioned_metadata_checksum_consistent_across_requests(
+    maven_artifact_api_client,
+    maven_repo_api_client,
+    random_artifact_factory,
+    maven_repo_factory,
+    maven_distribution_factory,
+    distribution_base_url,
+    monitor_task,
+):
+    """A checksum sidecar fetched a second after the document still matches the document.
+
+    A Maven client fetches ``maven-metadata.xml`` and its checksum sidecar as separate requests.
+    Because the document is generated at request time, its ``lastUpdated`` stamp (and therefore
+    every byte and checksum) must depend only on the live content, not on the wall clock -- or a
+    client whose two requests straddle a one-second boundary computes a checksum over a document
+    that no longer matches the separately generated sidecar, and checksum verification fails
+    (fatally under ``checksumPolicy=fail``). Sleeping past a full second between the two requests
+    deterministically crosses that boundary.
+    """
+    unique = uuid.uuid4().hex
+    artifact_id = "demo-lib"
+    ga_path = f"com/example/{unique}/{artifact_id}"
+
+    repo = maven_repo_factory(versioned=False)
+    distribution = maven_distribution_factory(repository=repo.pulp_href)
+    base_url = distribution_base_url(distribution.base_url)
+    metadata_url = urljoin(base_url, f"{ga_path}/maven-metadata.xml")
+
+    for version in ["1.0", "2.0"]:
+        artifact = random_artifact_factory(size=64)
+        content = maven_artifact_api_client.upload(
+            artifact=artifact.pulp_href,
+            relative_path=f"{ga_path}/{version}/{artifact_id}-{version}.jar",
+        )
+        monitor_task(
+            maven_repo_api_client.modify(
+                repo.pulp_href, {"add_content_units": [content.pulp_href]}
+            ).task
+        )
+
+    document = download_file(metadata_url)
+    assert document.response_obj.status == 200
+
+    # The client's two requests straddle a one-second boundary; the content is unchanged between
+    # them, so the sidecar must still describe the document the client already downloaded.
+    time.sleep(1.1)
+
+    for ext, hash_func in [
+        (".md5", hashlib.md5),
+        (".sha1", hashlib.sha1),
+        (".sha256", hashlib.sha256),
+    ]:
+        sidecar = download_file(metadata_url + ext)
+        assert sidecar.response_obj.status == 200
+        assert sidecar.body.decode().strip() == hash_func(document.body).hexdigest(), (
+            f"{ext} sidecar does not match a document fetched one second earlier -- "
+            f"maven-metadata.xml generation is not deterministic for unchanged content"
+        )
