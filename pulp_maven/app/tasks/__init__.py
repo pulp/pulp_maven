@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from xml.etree.ElementTree import Element, SubElement, tostring
 
 from asgiref.sync import sync_to_async
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, connection, transaction
 from django.db.models import Exists, OuterRef
 from redis.exceptions import RedisError
 
@@ -50,6 +50,87 @@ METADATA_FILENAMES = [
 PREFIXES_TXT_FILENAME = ".meta/prefixes.txt"
 
 
+# Transaction-scoped temp table carrying each unit's original membership timestamp across a
+# versioned<->unversioned conversion (PULP-3072). PostgreSQL temp tables are per-session, so
+# concurrent conversions in separate worker connections never collide on this name; ON COMMIT DROP
+# removes it when the conversion transaction ends.
+_MEMBERSHIP_DATES_TEMP_TABLE = "pulp_maven_3072_membership_dates"
+
+
+def _capture_membership_dates(relationships):
+    """Snapshot ``(content_id, original pulp_created)`` for ``relationships`` into a transaction-scoped
+    temp table, entirely in the database (PULP-3072).
+
+    ``relationships`` is a ``RepositoryContent`` queryset whose rows carry the authentic membership
+    timestamps: the versioned history rows of the base version for the forward conversion, and the
+    live unversioned rows for the reverse. The snapshot is taken with a single ``INSERT ... SELECT``
+    so none of the -- potentially millions of -- rows is ever materialized in the worker's memory.
+    Must be called inside the conversion's ``transaction.atomic()`` block (ON COMMIT DROP binds the
+    table's lifetime to that transaction, and the later restore reads it in the same transaction).
+
+    The table is deliberately left unindexed: the restore ``UPDATE`` hash-joins it (a sequential
+    scan of the snapshot), so a primary key on ``content_id`` would never be used and its btree would
+    add tens of seconds of index-maintenance to the bulk insert at millions of rows. PostgreSQL still
+    estimates the snapshot's size from its page count without ANALYZE, so the hash join is chosen
+    regardless.
+    """
+    select_sql, params = relationships.values_list(
+        "content_id", "pulp_created"
+    ).query.sql_with_params()
+    with connection.cursor() as cursor:
+        cursor.execute(f"DROP TABLE IF EXISTS {_MEMBERSHIP_DATES_TEMP_TABLE}")
+        cursor.execute(
+            f"CREATE TEMP TABLE {_MEMBERSHIP_DATES_TEMP_TABLE} "
+            "(content_id uuid, pulp_created timestamp with time zone) ON COMMIT DROP"
+        )
+        cursor.execute(
+            f"INSERT INTO {_MEMBERSHIP_DATES_TEMP_TABLE} (content_id, pulp_created) {select_sql}",
+            params,
+        )
+
+
+def _restore_membership_dates(repository, added_version=None):
+    """Reset ``RepositoryContent.pulp_created`` on freshly-created membership rows to each unit's
+    captured original membership time via one set-based ``UPDATE`` (PULP-3072).
+
+    Converting a repository between versioned and unversioned re-creates ``RepositoryContent`` rows
+    whose ``pulp_created`` would otherwise default to the conversion time, resetting the packages API
+    ``last_updated``/``created_at`` for every affected package. The originals are read from the temp
+    table populated by ``_capture_membership_dates``. The rows to fix are the live unversioned rows
+    (``version_added IS NULL``) when ``added_version`` is ``None``, or the rows added in
+    ``added_version`` (a ``RepositoryVersion``) otherwise. The ``UPDATE`` joins the membership table
+    to the snapshot on ``content_id`` -- served by the ``unique_unversioned_repository_content``
+    partial index (forward) or the ``repository_id``/``version_added`` indexes (reverse) -- so it is
+    a single index-driven pass in the database rather than millions of rows streamed through the
+    worker and rewritten batch by batch. Units absent from the snapshot (e.g. index pages, which are
+    not carried over) are left untouched. Must run inside the conversion's ``transaction.atomic()``
+    block, after ``_capture_membership_dates``.
+    """
+    if added_version is None:
+        predicate = "rc.version_added_id IS NULL"
+        predicate_params = []
+    elif added_version.pk is None:
+        # The delta was empty, so pulpcore discarded the new (empty) RepositoryVersion: there are no
+        # newly-added rows to restore.
+        return
+    else:
+        predicate = "rc.version_added_id = %s"
+        predicate_params = [added_version.pk]
+    with connection.cursor() as cursor:
+        cursor.execute(
+            f"""
+            UPDATE core_repositorycontent AS rc
+               SET pulp_created = snap.pulp_created
+              FROM {_MEMBERSHIP_DATES_TEMP_TABLE} AS snap
+             WHERE rc.content_id = snap.content_id
+               AND rc.repository_id = %s
+               AND {predicate}
+               AND rc.pulp_created IS DISTINCT FROM snap.pulp_created
+            """,
+            [repository.pk, *predicate_params],
+        )
+
+
 def convert_to_unversioned(repository_pk):
     """Convert a versioned MavenRepository into an unversioned one in place.
 
@@ -84,6 +165,13 @@ def convert_to_unversioned(repository_pk):
     # left unversioned but empty, and a retry hits the "already unversioned" guard and can never
     # recover. The guard above and base_version are read before the block, while still versioned.
     with transaction.atomic():
+        # Snapshot each unit's original membership timestamp before seeding re-creates its
+        # RepositoryContent row (PULP-3072): the seeded rows would otherwise default pulp_created to
+        # the conversion time. Captured into a transaction-scoped temp table so the restore scales to
+        # millions of artifacts without materializing them in the memory-limited worker. Taken inside
+        # the atomic block because the temp table's ON COMMIT DROP binds it to this transaction, and
+        # from the base version's history rows, which the flip below does not touch.
+        _capture_membership_dates(base_version._content_relationships())
         # Repository.save() has a BEFORE_UPDATE lifecycle hook that forbids changing `versioned`
         # after creation. This conversion deliberately flips it, so bypass the hook with a direct
         # UPDATE and mirror the changes on the in-memory instance for new_version() below.
@@ -104,6 +192,9 @@ def convert_to_unversioned(repository_pk):
                 pass
         finally:
             _conversion_ctx.active = False
+        # Preserve the original membership timestamps on the seeded unversioned rows so the
+        # conversion is transparent to packages API consumers (PULP-3072).
+        _restore_membership_dates(repository)
 
 
 def convert_to_versioned(repository_pk):
@@ -181,6 +272,16 @@ def convert_to_versioned(repository_pk):
             with repository.new_version() as new_version:
                 new_version.add_content(added)
                 new_version.remove_content(removed)
+                # Snapshot the original membership timestamps of the live unversioned rows before they
+                # are deleted (PULP-3072): the delta content (``added``) gets brand-new
+                # version_added=new_version rows whose pulp_created would default to the conversion
+                # time, resetting the packages API last_updated/created_at for those packages. Into a
+                # transaction-scoped temp table so it scales without materializing the live set.
+                _capture_membership_dates(
+                    RepositoryContent.objects.filter(
+                        repository_id=repository.pk, version_added__isnull=True
+                    )
+                )
                 # Drop the live membership rows (version_added IS NULL) here, inside the version
                 # block and before finalize. add_content/remove_content evaluate their querysets
                 # immediately, so the delta is already applied. If these rows survived into finalize,
@@ -193,6 +294,10 @@ def convert_to_versioned(repository_pk):
                 ).delete()
         finally:
             _conversion_ctx.active = False
+        # Restore the original membership timestamps on the delta rows added into the new version, so
+        # content added while unversioned keeps its original packages API timestamp (PULP-3072).
+        # Carried-forward rows keep their own (earlier) pulp_created and are not matched here.
+        _restore_membership_dates(repository, added_version=new_version)
         # Drop the now-superseded unversioned-only path index. It is ignored by versioned serving
         # but stale.
         # Delete the path index directory (is_dir=True) rows before the file (is_dir=False) rows.
