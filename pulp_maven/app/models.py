@@ -46,6 +46,13 @@ _pull_through_ctx = threading.local()
 # unversioned (finalize auto-scopes those).
 _conversion_ctx = threading.local()
 
+# Set by the base_version_copy task around new_version(base_version=...) to tell
+# finalize_new_version that the new version is a verbatim copy of its base_version: the
+# maven-metadata.xml, HTML index pages and package units are carried over, so regenerating
+# them is redundant (and would rewrite maven-metadata.xml's volatile lastUpdated, diverging
+# the copy from its source).
+_base_copy_ctx = threading.local()
+
 
 class MavenContentMixin:
     @staticmethod
@@ -852,16 +859,25 @@ class MavenRepository(Repository, AutoAddObjPermsMixin):
                 self._generate_metadata(new_version)
             return
         remove_duplicates(new_version)
+        base_copy = getattr(_base_copy_ctx, "active", False)
         if not getattr(_pull_through_ctx, "active", False):
-            # Converting back to versioned carries the live content over verbatim: its packages and
-            # maven-metadata.xml are already present, so skip regenerating them (which would be
-            # redundant and mint duplicate units). Index pages still need regenerating for the
-            # directories whose listings changed while unversioned -- _generate_index_pages
-            # auto-scopes to the added/removed content, and rebuilds from the carried-forward pages.
-            if not getattr(_conversion_ctx, "active", False):
+            # A base_version copy (dispatched via the `copy` action / base_version_copy task)
+            # carries the maven-metadata.xml, HTML index pages and package units over from the
+            # base version verbatim; regenerating them is redundant and would rewrite the
+            # maven-metadata.xml lastUpdated, so the copy would diverge from its source. The Bloom
+            # filter (Redis, keyed by the new repository) and the path index (S3, keyed by the new
+            # version) are not carried by a content copy, so they still run below.
+            #
+            # Converting back to versioned (_conversion_ctx) likewise carries packages and
+            # maven-metadata.xml over verbatim, so skip regenerating them (redundant, mints
+            # duplicate units); index pages still need regenerating for the directories whose
+            # listings changed while unversioned -- _generate_index_pages auto-scopes to the
+            # added/removed content and rebuilds from the carried-forward pages.
+            if not getattr(_conversion_ctx, "active", False) and not base_copy:
                 self._ensure_packages(new_version)
                 self._generate_metadata(new_version)
-            self._generate_index_pages(new_version)
+            if not base_copy:
+                self._generate_index_pages(new_version)
             self._generate_bloom_filter(new_version)
 
         from pulp_maven.app.path_index.publish import finalize
