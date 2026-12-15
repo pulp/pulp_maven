@@ -217,8 +217,12 @@ def convert_to_versioned(repository_pk):
       the carried-forward pages).
 
     The delta is computed with ``Exists``/``~Exists`` subqueries, never a ``pk__in`` over the full
-    live set, so it does not hit PostgreSQL's bind-parameter cap on large repositories. Requires the
-    repository to have at least one version (a born-unversioned repository has none to build on).
+    live set, so it does not hit PostgreSQL's bind-parameter cap on large repositories.
+
+    A repository created unversioned that never had a repository version (GitHub #609) has no base to
+    build on. In that case the entire live content becomes the first version's content on top of a
+    freshly created empty version 0, so the result is indistinguishable from a repository that was
+    created versioned.
 
     The repository must not be served or deployed to while this runs. The exclusive task lock does
     not block Maven deploys, which take no repository lock, so a deploy overlapping the conversion
@@ -237,21 +241,26 @@ def convert_to_versioned(repository_pk):
     if repository.versioned:
         raise ValueError("Repository is already versioned.")
     base = repository.versions.complete().order_by("number").last()
-    if base is None:
-        raise ValueError("Repository has no version to build on; cannot convert to versioned.")
 
     # Post-conversion delta, expressed as subqueries so neither the live set nor the base set is
     # ever materialized into a pk__in (which would exceed PostgreSQL's 65535-parameter cap at scale).
     live_rel = RepositoryContent.objects.filter(
         repository_id=repository.pk, version_added__isnull=True, content_id=OuterRef("pk")
     )
-    base_rel = base._content_relationships().filter(content_id=OuterRef("pk"))
-    added = Content.objects.filter(Exists(live_rel)).filter(~Exists(base_rel))
-    removed = (
-        Content.objects.filter(Exists(base_rel))
-        .filter(~Exists(live_rel))
-        .exclude(pulp_type=MavenIndexPage.get_pulp_type())
-    )
+    if base is None:
+        # Born-unversioned repository (GitHub #609): no base version. Every live unit is "added"
+        # into the first version and nothing is removed; the empty version 0 baseline is created in
+        # the atomic block below so the live content lands in version 1.
+        added = Content.objects.filter(Exists(live_rel))
+        removed = Content.objects.none()
+    else:
+        base_rel = base._content_relationships().filter(content_id=OuterRef("pk"))
+        added = Content.objects.filter(Exists(live_rel)).filter(~Exists(base_rel))
+        removed = (
+            Content.objects.filter(Exists(base_rel))
+            .filter(~Exists(live_rel))
+            .exclude(pulp_type=MavenIndexPage.get_pulp_type())
+        )
 
     # Flip and rebuild atomically so a failure rolls the flip back: otherwise the repository is left
     # versioned without a version reflecting its content, and a retry hits the "already versioned"
@@ -264,6 +273,12 @@ def convert_to_versioned(repository_pk):
         # `versioned` as changed and trip the hook.
         MavenRepository.objects.filter(pk=repository.pk).update(versioned=True)
         repository.refresh_from_db()
+        if base is None:
+            # The repository was created unversioned and never had a version 0 (GitHub #609): maven
+            # skips create_initial_version() for unversioned repositories. Create the empty version 0
+            # baseline now (it advances next_version to 1) so the live content, carried by the
+            # new_version() below, lands in version 1 -- matching every other versioned repository.
+            repository.create_initial_version()
         # new_version() seeds content_ids from the base version (so its content, including index
         # pages, carries forward); add/remove apply only the delta. _conversion_ctx tells
         # finalize_new_version to skip packages/metadata regeneration (carried over verbatim).

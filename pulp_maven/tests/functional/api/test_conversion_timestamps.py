@@ -13,6 +13,8 @@ import pytest
 import requests
 import urllib3
 
+from pulp_maven.tests.functional.utils import download_file
+
 # The dev/CI deployment serves content/actions over https with a self-signed cert;
 # match the other functional tests and silence the warning.
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -150,3 +152,67 @@ def test_convert_to_versioned_preserves_added_package_timestamps(
 
     after = _packages(bindings_cfg, repo.pulp_href)
     _assert_timestamps_equal(before, after, [(group_id, "alpha"), (group_id, "beta")])
+
+
+@pytest.mark.parallel
+def test_convert_to_versioned_from_born_unversioned_repository(
+    maven_artifact_api_client,
+    maven_repo_api_client,
+    maven_repo_factory,
+    maven_distribution_factory,
+    distribution_base_url,
+    pom_file_factory,
+    monitor_task,
+    bindings_cfg,
+):
+    """convert_to_versioned must work for a repository created unversioned that never had a
+    repository version (GitHub #609).
+
+    A born-unversioned repository has no base version to build on. The conversion must treat
+    the live content as the first version's content, producing a repository that looks like any
+    other versioned one: an empty version 0 baseline with all current content in version 1. The
+    packages API timestamps of that content must be preserved across the conversion (PULP-3072).
+    """
+    group_id = f"com.example.{uuid.uuid4().hex[:8]}"
+    repo = maven_repo_factory(versioned=False)
+    assert repo.versioned is False
+
+    # Seed live content via modify(); no repository version is created for an unversioned repo.
+    repo = _add_poms(
+        maven_artifact_api_client,
+        maven_repo_api_client,
+        pom_file_factory,
+        monitor_task,
+        repo,
+        [(group_id, "gamma", "1.0.0"), (group_id, "gamma", "2.0.0")],
+    )
+
+    before = _packages(bindings_cfg, repo.pulp_href)
+    assert (group_id, "gamma") in before
+
+    # Ensure a measurable gap between membership creation and the conversion.
+    time.sleep(1)
+    # Before the fix this task raises
+    # ValueError("Repository has no version to build on; cannot convert to versioned.")
+    # and monitor_task surfaces the failure.
+    _convert(bindings_cfg, repo.pulp_href, "convert_to_versioned", monitor_task)
+
+    repo = maven_repo_api_client.read(repo.pulp_href)
+    assert repo.versioned is True
+    # The converted repo looks like a normal versioned repo: an empty version 0 baseline with
+    # all current content in version 1 (not content-in-version-0).
+    assert repo.latest_version_href is not None
+    assert repo.latest_version_href.rstrip("/").endswith("versions/1")
+
+    after = _packages(bindings_cfg, repo.pulp_href)
+    assert (group_id, "gamma") in after
+    _assert_timestamps_equal(before, after, [(group_id, "gamma")])
+
+    # The converted repo serves versioned directory listings from index pages generated for the
+    # new version (there were none to carry forward from a born-unversioned repo).
+    distribution = maven_distribution_factory(repository=repo.pulp_href)
+    base_url = distribution_base_url(distribution.base_url)
+    ga_dir = group_id.replace(".", "/") + "/gamma/"
+    listing = download_file(urljoin(base_url, ga_dir)).body.decode()
+    assert "1.0.0/" in listing
+    assert "2.0.0/" in listing
