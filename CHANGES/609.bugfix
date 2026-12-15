@@ -1,0 +1,1 @@
+Fixed `convert_to_versioned` for a repository created unversioned that never had a repository version: its live content now becomes version 1 on top of an empty version 0 instead of failing.

@@ -163,8 +163,12 @@ def test_retry_safe_after_reconstitution_failure(domain, monkeypatch):
     assert ("org.a", "lib", "1.0") in _version_gavs(repo.latest_version())
 
 
-def test_born_unversioned_repository_raises(domain, monkeypatch):
-    """A repository created unversioned (API-reachable) has no base version to build on."""
+def test_born_unversioned_repository_converts(domain, monkeypatch):
+    """A repository created unversioned that never had a version converts (GitHub #609).
+
+    With no base version to build on, the live content becomes version 1 on top of a freshly
+    created empty version 0 -- the same shape as any repository created versioned.
+    """
     _no_index(monkeypatch)
     repo = MavenRepository.objects.create(name=str(uuid4()), versioned=False)
     units = gav_units("org.a", "lib", "1.0")
@@ -173,10 +177,16 @@ def test_born_unversioned_repository_raises(domain, monkeypatch):
     assert repo.versioned is False
     assert not repo.versions.complete().exists()
 
-    with pytest.raises(ValueError):
-        convert_to_versioned(repo.pk)
+    convert_to_versioned(repo.pk)
     repo.refresh_from_db()
-    assert repo.versioned is False  # guard fires before the flip
+
+    assert repo.versioned is True
+    # Empty version 0 baseline plus the live content in version 1.
+    assert sorted(repo.versions.complete().values_list("number", flat=True)) == [0, 1]
+    assert _version_gavs(repo.versions.complete().get(number=0)) == set()
+    latest = repo.latest_version()
+    assert latest.number == 1
+    assert ("org.a", "lib", "1.0") in _version_gavs(latest)
 
 
 def test_metadata_not_regenerated_on_convert(domain, monkeypatch):
