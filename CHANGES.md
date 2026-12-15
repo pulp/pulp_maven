@@ -8,6 +8,15 @@
 
 [//]: # (towncrier release notes start)
 
+## 0.41.0 (2026-12-15) {: #0.41.0 }
+
+#### Features {: #0.41.0-feature }
+
+- Add a repository `copy` action that creates a new repository version from a base_version, reusing the carried maven-metadata.xml, HTML index pages and package units instead of regenerating them.
+  [#611](https://github.com/pulp/pulp_maven/issues/611)
+
+---
+
 ## 0.39.0 (2026-12-10) {: #0.39.0 }
 
 #### Features {: #0.39.0-feature }
