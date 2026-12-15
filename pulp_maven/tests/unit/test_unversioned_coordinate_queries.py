@@ -86,7 +86,12 @@ def test_unversioned_finalize_uses_coordinate_join_not_same_coordinates(domain, 
 
 
 def test_unversioned_packages_and_metadata_are_correct(domain, monkeypatch):
-    """Parity: packages and maven-metadata.xml match the versioned behavior on an unversioned repo."""
+    """Unversioned finalize materializes packages, version-level SNAPSHOT metadata and prefixes.txt.
+
+    The artifact-level maven-metadata.xml is NOT materialized -- an unversioned repository serves it
+    dynamically from live content in the content handler (pulp/pulp_maven#601). Packages and the
+    version-level SNAPSHOT metadata still match the versioned behavior.
+    """
     repo = _unversioned_repo(monkeypatch)
     _add(repo, ("org.example", "lib", "1.0"), ("org.example", "lib", "2.0"))
     _add(repo, ("com.other", "tool", "1.0-SNAPSHOT"))
@@ -99,18 +104,17 @@ def test_unversioned_packages_and_metadata_are_correct(domain, monkeypatch):
         ("org.example", "lib", "2.0", "lib library"),
     ]
     metadata = MavenMetadata.objects.filter(pk__in=pkg_rels)
+    # No artifact-level (version=None) maven-metadata.xml is materialized; only the version-level
+    # SNAPSHOT metadata and the repository-level prefixes.txt remain.
     assert set(metadata.values_list("group_id", "artifact_id", "version", "filename")) == {
         ("", "", None, PREFIXES_TXT_FILENAME),
-        *[("com.other", "tool", None, f) for f in sorted(FILES)],
         *[("com.other", "tool", "1.0-SNAPSHOT", f) for f in sorted(FILES)],
-        *[("org.example", "lib", None, f) for f in sorted(FILES)],
     }
     paths = dict(
         ContentArtifact.objects.filter(content__in=metadata).values_list(
             "relative_path", "artifact__file"
         )
     )
-    assert "<version>2.0</version>" in read(paths["org/example/lib/maven-metadata.xml"])
     assert (
         read(paths[PREFIXES_TXT_FILENAME])
         == "## repository-prefixes/2.0\n/com/other\n/org/example\n"

@@ -18,7 +18,7 @@ do not need the history and rollback that repository versions provide.
 | --- | --- | --- |
 | Repository versions | A new version per add/remove | None; content stored directly |
 | Directory listings | Pre-generated HTML index pages | Rendered on demand from the path index |
-| `maven-metadata.xml` | Refreshed on finalize | Refreshed on every add/remove |
+| `maven-metadata.xml` | Refreshed on finalize | Generated on demand from live content |
 | Concurrent `mvn deploy` to one repo | Serialized by an exclusive lock; losers get **HTTP 429** | Lock-free; all succeed (`201`) |
 | History / rollback | Yes | No |
 | Cost of a deploy | Scales with total repo size | Scales with the change |
@@ -69,8 +69,18 @@ and `mvn deploy` are identical to the versioned case.
 - **Directory listings are rendered on demand** from the content path index.
   Unversioned repositories do not pre-generate `MavenIndexPage` HTML index pages
   or a bloom filter.
-- **`maven-metadata.xml` is still refreshed** on every add/remove, so Maven
-  clients continue to see up-to-date version metadata.
+- **The artifact-level `maven-metadata.xml` is generated on demand** from the
+  repository's live content when a client requests it, rather than being
+  materialized as a stored content unit and re-rendered on every add/remove.
+  Clients always see up-to-date version metadata with no per-change
+  regeneration work. Because it is built at request time, the `<versions>`
+  list, `<latest>`, and `<release>` follow the
+  [Maven version-order specification](https://maven.apache.org/pom.html#version-order-specification)
+  — for example `1.10.0` sorts after `1.9.0`, and a `-SNAPSHOT` or `-RC`
+  pre-release sorts below the corresponding release — rather than a plain
+  lexicographic sort. Its checksum sidecars (`maven-metadata.xml.md5`,
+  `.sha1`, and `.sha256`) are generated from the same document, so they always
+  match it.
 - **Concurrent deploys do not return `429`.** On a versioned repository the
   deploy (`PUT`) API dispatches an immediate, exclusive-locked task; when a
   second deploy to the same repository cannot acquire the lock its task is
@@ -129,8 +139,10 @@ Converting an already-unversioned repository returns `400`
 When modifying an unversioned repository you can pass a `base_version` to copy
 that version's current state into the repository — a convenient migration aid if
 you want to seed from a version other than the latest. HTML index-page content
-(`maven.index-page`) is excluded from the seeded content, and
-`maven-metadata.xml` is regenerated for the seeded artifacts.
+(`maven.index-page`) is excluded from the seeded content; the artifact-level
+`maven-metadata.xml` is served dynamically rather than stored (as described
+above), while version-level SNAPSHOT metadata is generated for the seeded
+artifacts.
 
 ## Convert back to versioned
 

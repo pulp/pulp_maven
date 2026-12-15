@@ -1,0 +1,1 @@
+Unversioned Maven repositories now serve the artifact-level `maven-metadata.xml` (and its checksum sidecars) dynamically from their live content in the content handler, instead of materializing it as a stored content unit. The dynamically generated document orders versions according to the Maven version specification.
