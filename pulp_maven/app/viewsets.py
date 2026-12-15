@@ -68,6 +68,7 @@ from pulp_maven.app.serializers import (
     MavenMetadataUploadSerializer,
     MavenPackageSerializer,
     MavenRemoteSerializer,
+    MavenRepositoryCopySerializer,
     MavenRepositoryFlatPackageSerializer,
     MavenRepositoryMetricsSerializer,
     MavenRepositoryPackageSerializer,
@@ -509,7 +510,7 @@ class MavenRepositoryViewSet(RepositoryViewSet, ModifyRepositoryActionMixin, Rol
                 ],
             },
             {
-                "action": ["modify", "convert_to_unversioned", "convert_to_versioned"],
+                "action": ["modify", "convert_to_unversioned", "convert_to_versioned", "copy"],
                 "principal": "authenticated",
                 "effect": "allow",
                 "condition": [
@@ -1144,6 +1145,45 @@ class MavenRepositoryViewSet(RepositoryViewSet, ModifyRepositoryActionMixin, Rol
             convert_to_versioned,
             exclusive_resources=[repository],
             kwargs={"repository_pk": str(repository.pk)},
+        )
+        return OperationPostponedResponse(result, request)
+
+    @extend_schema(
+        summary="Copy from a base version",
+        description=(
+            "Create a new repository version whose content is a verbatim copy of the given "
+            "base_version, with no net add/remove. The base version's already-generated "
+            "maven-metadata.xml, HTML index pages and package units are carried over and reused "
+            "instead of being regenerated, so the copy's metadata is byte-identical to the source "
+            "(including its lastUpdated). The Bloom filter and path index are built for the new "
+            "repository/version. Use this to clone a repository (or one of its versions) cheaply; "
+            "to copy and also add or remove content, use the modify endpoint with base_version."
+        ),
+        request=MavenRepositoryCopySerializer,
+        responses={202: AsyncOperationResponseSerializer},
+    )
+    @action(detail=True, methods=["post"], serializer_class=MavenRepositoryCopySerializer)
+    def copy(self, request, pk, **kwargs):
+        """Create a new version from a base_version, reusing its carried content."""
+        from pulp_maven.app.tasks import base_version_copy
+
+        repository = self.get_object()
+        if not repository.versioned:
+            raise ValidationError(
+                "Unversioned repositories do not support base_version copy; they serve their "
+                "current state dynamically."
+            )
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        base_version = serializer.validated_data["base_version"]
+        result = dispatch(
+            base_version_copy,
+            exclusive_resources=[repository],
+            shared_resources=[base_version.repository],
+            kwargs={
+                "repository_pk": str(repository.pk),
+                "base_version_pk": str(base_version.pk),
+            },
         )
         return OperationPostponedResponse(result, request)
 

@@ -42,6 +42,19 @@ class MavenRepositorySerializer(platform.RepositorySerializer):
         model = models.MavenRepository
 
 
+class MavenRepositoryCopySerializer(platform.ValidateFieldsMixin, serializers.Serializer):
+    """Serializer for the repository ``copy`` action."""
+
+    base_version = platform.RepositoryVersionRelatedField(
+        required=True,
+        help_text=_(
+            "A repository version whose content will be copied verbatim into a new version of "
+            "this repository. Its maven-metadata.xml, HTML index pages and package units are "
+            "reused instead of being regenerated."
+        ),
+    )
+
+
 class MavenArtifactSerializer(platform.SingleArtifactContentUploadSerializer):
     """
     A Serializer for MavenArtifact.

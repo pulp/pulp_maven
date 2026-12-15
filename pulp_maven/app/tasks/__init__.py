@@ -15,6 +15,7 @@ from redis.exceptions import RedisError
 from pulpcore.plugin.models import (
     Artifact,
     ContentArtifact,
+    RepositoryVersion,
 )
 from pulpcore.plugin.tasking import add_and_remove
 
@@ -129,6 +130,32 @@ def _restore_membership_dates(repository, added_version=None):
             """,
             [repository.pk, *predicate_params],
         )
+
+
+def base_version_copy(repository_pk, base_version_pk):
+    """Create a new version of ``repository`` whose content is a verbatim copy of ``base_version``.
+
+    This backs the repository ``copy`` action: it reproduces a repository (or a specific version of
+    one) into ``repository`` as a new version, with no net add/remove. ``new_version(base_version)``
+    carries the base version's content over -- including its already-generated maven-metadata.xml,
+    HTML index-page units and package units -- so ``_base_copy_ctx`` tells ``finalize_new_version``
+    to skip regenerating them (redundant, and regeneration would rewrite maven-metadata.xml's
+    lastUpdated and diverge the copy from its source). The Bloom filter and path index are not
+    carried by a content copy, so finalize still builds them for the new repository/version.
+
+    The target repository is locked exclusively and the base version's repository is locked shared
+    by the caller's ``dispatch``.
+    """
+    from pulp_maven.app.models import _base_copy_ctx
+
+    repository = MavenRepository.objects.get(pk=repository_pk)
+    base_version = RepositoryVersion.objects.get(pk=base_version_pk)
+    _base_copy_ctx.active = True
+    try:
+        with repository.new_version(base_version=base_version):
+            pass  # pure copy by construction -- no add/remove
+    finally:
+        _base_copy_ctx.active = False
 
 
 def convert_to_unversioned(repository_pk):
