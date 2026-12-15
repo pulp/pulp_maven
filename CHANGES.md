@@ -8,6 +8,26 @@
 
 [//]: # (towncrier release notes start)
 
+## 0.40.0 (2026-12-15) {: #0.40.0 }
+
+#### Bugfixes {: #0.40.0-bugfix }
+
+- Preserved package `last_updated`/`created_at` when converting a Maven repository between versioned and unversioned.
+  [#607](https://github.com/pulp/pulp_maven/issues/607)
+- Fixed `convert_to_versioned` for a repository created unversioned that never had a repository version: its live content now becomes version 1 on top of an empty version 0 instead of failing.
+  [#609](https://github.com/pulp/pulp_maven/issues/609)
+
+#### Improved Documentation {: #0.40.0-doc }
+
+- Documented migrating a Maven repository to an unversioned repository.
+  [#600](https://github.com/pulp/pulp_maven/issues/600)
+
+#### Misc {: #0.40.0-misc }
+
+- [#603](https://github.com/pulp/pulp_maven/issues/603)
+
+---
+
 ## 0.39.0 (2026-12-10) {: #0.39.0 }
 
 #### Features {: #0.39.0-feature }
