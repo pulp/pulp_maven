@@ -1,0 +1,3 @@
+Fixed the catalog `repository_version` filter rejecting valid repository version hrefs with
+"is not a valid repository version" on pulpcore 3.126.1+ when the API version is part of the URL
+(for example with `ENABLE_V4_API`).
