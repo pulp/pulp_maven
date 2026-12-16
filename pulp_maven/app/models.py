@@ -1298,7 +1298,7 @@ class MavenRepository(Repository, AutoAddObjPermsMixin):
         ):
             versions_by_pair[(group_id, artifact_id)].add(version)
         entries = [
-            _metadata_entry(group_id, artifact_id, sorted(versions))
+            _metadata_entry(group_id, artifact_id, versions)
             for (group_id, artifact_id), versions in versions_by_pair.items()
         ]
 

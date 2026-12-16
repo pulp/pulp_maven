@@ -39,7 +39,7 @@ Each row includes both a simple version list and per-version metadata:
 }
 ```
 
-`set(versions)` is always the same as `set(latest_releases[].version)`. Both lists are newest-first using numeric-token version order (`1.10` before `1.9` before `1.2`). There is one `latest_releases` entry per **logical version** (after stripping a trailing rebuild suffix `\.[a-zA-Z]+-[^.]+$` at the end of `version`: a `.`, letters, a `-`, then the rest of that last segment).
+`set(versions)` is always the same as `set(latest_releases[].version)`. Both lists are newest-first using [Maven version order](https://maven.apache.org/pom.html#version-order-specification) (`1.10` before `1.9` before `1.2`, `2.0` before `2.0-RC1`). There is one `latest_releases` entry per **logical version** (after stripping a trailing rebuild suffix `\.[a-zA-Z]+-[^.]+$` at the end of `version`: a `.`, letters, a `-`, then the rest of that last segment).
 
 `5.3.17.rhlw-00001`, `5.3.17.rhlw-00001-n0001`, and `5.3.18.lw-1` share bases `5.3.17` / `5.3.18`. Versions that are not that last-segment shape are unchanged: `4.3.0-redhat-1`, `5.3.18-anything`, `5.3.18.anything`. `5.3.180` is a different version than `5.3.18`.
 

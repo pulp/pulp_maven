@@ -1,0 +1,5 @@
+Generated `maven-metadata.xml` files (and the package catalog) now order versions per the
+[Maven version order specification](https://maven.apache.org/pom.html#version-order-specification)
+instead of lexicographically, so `<latest>` and `<release>` point to the correct version
+(e.g. `1.10.0` over `1.9.0`, `2.0` over `2.0-RC1`). Existing metadata is corrected on the next
+content change; run the repository `repair_metadata` action to fix it immediately.

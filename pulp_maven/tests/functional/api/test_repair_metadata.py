@@ -113,6 +113,28 @@ def test_repair_metadata_restores_missing_metadata(
 
 
 @pytest.mark.parallel
+def test_repair_metadata_orders_versions_per_maven(
+    populated_repo,
+    maven_repo_api_client,
+    monitor_task,
+):
+    """Versions follow Maven order, not string order (issue #597)."""
+    repo, base_url, uid = populated_repo(
+        [("com", "orderlib", ["1.10.0", "2.0", "1.2.0", "2.1-SNAPSHOT", "2.0-RC1", "1.9.0"])]
+    )
+
+    monitor_task(maven_repo_api_client.repair_metadata(repo.pulp_href).task)
+
+    downloaded = download_file(urljoin(base_url, f"com/{uid}/orderlib/maven-metadata.xml"))
+    versioning = ElementTree.fromstring(downloaded.body).find("versioning")
+    # Not sorted here on purpose: the generated order itself is under test.
+    versions = [v.text for v in versioning.findall("versions/version")]
+    assert versions == ["1.2.0", "1.9.0", "1.10.0", "2.0-RC1", "2.0", "2.1-SNAPSHOT"]
+    assert versioning.findtext("latest") == "2.1-SNAPSHOT"
+    assert versioning.findtext("release") == "2.0"
+
+
+@pytest.mark.parallel
 def test_repair_metadata_fixes_stale_metadata(
     maven_repo_factory,
     maven_distribution_factory,
