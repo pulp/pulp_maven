@@ -46,10 +46,11 @@ def served_artifact(file):
 
     Older pulpcore streams `artifact.file`; newer pulpcore opens `file.name` through
     `artifact.pulp_domain.get_storage()`. The domain is preloaded, as in production.
+    pulpcore >= 3.126.1 reads the size from `artifact.size` rather than `file.size`.
     """
     scope = domain()
     scope.get_storage = lambda: SimpleNamespace(open=lambda name, mode="rb": file)
-    obj = Artifact(pulp_domain=scope)
+    obj = Artifact(pulp_domain=scope, size=file.size)
     obj.file = file
     return obj
 
@@ -149,7 +150,12 @@ def test_conditional_html_and_head_do_not_read_storage(settings):
 
         async def handle(request):
             return IndexedArtifactResponse(
-                SimpleNamespace(file=file), item, scope, "index.html", {}, inline_html=True
+                SimpleNamespace(file=file, size=item.size),
+                item,
+                scope,
+                "index.html",
+                {},
+                inline_html=True,
             )
 
         app.router.add_get("/", handle)
@@ -256,7 +262,7 @@ def test_artifact_redirect_preserves_head_and_indexed_validators(settings):
     storage = Mock()
     storage.url.return_value = "https://objects.example.test/artifact"
     scope.get_storage = lambda: storage
-    obj = SimpleNamespace(file=SimpleNamespace(name="artifact/hash"))
+    obj = SimpleNamespace(file=SimpleNamespace(name="artifact/hash"), size=entry().size)
 
     async def exercise():
         async def handle(request):

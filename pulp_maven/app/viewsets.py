@@ -589,19 +589,20 @@ class MavenRepositoryViewSet(RepositoryViewSet, ModifyRepositoryActionMixin, Rol
                 found_kwargs = resolve(urlparse(href).path).kwargs
             except Resolver404:
                 raise ValidationError({"repository_version": f"URI not valid: {href}"}) from None
+            # Keep only the kwargs that identify the version. Others, such as the API root
+            # and API version (``version``, renamed ``pulp_api_version`` in pulpcore 3.126.1),
+            # are not RepositoryVersion fields.
             lookup = {}
             for key, value in found_kwargs.items():
                 if key.endswith("_pk"):
                     lookup[f"{key[:-3]}__pk"] = value
+                elif key in ("pk", "number"):
+                    lookup[key] = value
                 elif key == "pulp_domain":
                     # The domain lives on the repository. RepositoryVersion has no
                     # pulp_domain field, so a domain-prefixed href must not filter on it.
                     if hasattr(RepositoryVersion, "pulp_domain"):
                         lookup["pulp_domain__name"] = value
-                elif key in ("api_root", "version"):
-                    continue
-                else:
-                    lookup[key] = value
 
         try:
             return RepositoryVersion.objects.defer("content_ids").get(**lookup)
