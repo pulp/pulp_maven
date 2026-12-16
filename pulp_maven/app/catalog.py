@@ -283,7 +283,7 @@ def assemble_package_index(content_qs, ga_rows, repository_version):
     """Build package-index dicts for ``ga_rows``.
 
     Each row is one ``(group_id, artifact_id)``. ``versions`` are distinct base
-    versions, newest first (numeric-token order). ``latest_releases`` keeps the
+    versions, newest first (Maven version order). ``latest_releases`` keeps the
     newest rebuild (latest ``pulp_created``) per base version in the same order. ``created_at`` is that unit's
     repository-membership time (``RepositoryContent.pulp_created``), falling
     back to the content unit's ``pulp_created``. ``last_updated`` is the newest
